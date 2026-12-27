@@ -1,5 +1,5 @@
 import React from 'react';
-import { Clock, Download, Images, Send } from 'lucide-react';
+import { Clock, Images, Send } from 'lucide-react';
 import type { AppTab } from '../types';
 
 interface BottomNavProps {
@@ -16,7 +16,6 @@ const ITEMS: Array<{
   { id: 'transfer', label: 'Transfer', icon: Send },
   { id: 'photos', label: 'Photos', icon: Images },
   { id: 'history', label: 'History', icon: Clock },
-  { id: 'install', label: 'Install', icon: Download },
 ];
 
 export const BottomNav: React.FC<BottomNavProps> = ({
@@ -27,9 +26,9 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   return (
     <nav
       aria-label="Mobile navigation"
-      className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200/90 bg-white/95 backdrop-blur-md pb-safe lg:hidden"
+      className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200/90 bg-white/95 backdrop-blur-sm pb-safe sm:hidden"
     >
-      <div className="grid h-16 grid-cols-4 items-center">
+      <div className="grid h-16 grid-cols-3 items-center">
         {ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;

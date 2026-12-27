@@ -10,7 +10,6 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  PeerInfo,
   QualityMode,
   QueuedPhoto,
   TransferMode,
@@ -26,13 +25,11 @@ interface PhotoComposerProps {
   onAddFiles: (files: File[]) => void;
   onRemovePhoto: (id: string) => void;
   onClearAll: () => void;
-  peers: PeerInfo[];
-  myEmail: string;
+  connectedCount: number;
   peerEmail: string;
-  roomCode: string;
   isSending: boolean;
   progress: TransferProgressState;
-  onBeamP2P: () => void;
+  onSendP2P: () => void;
   onShareNative: () => void;
   onDownloadZip: () => void;
   onOpenGmailCompose: () => void;
@@ -47,11 +44,11 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
   onAddFiles,
   onRemovePhoto,
   onClearAll,
-  peers,
+  connectedCount,
   peerEmail,
   isSending,
   progress,
-  onBeamP2P,
+  onSendP2P,
   onShareNative,
   onDownloadZip,
   onOpenGmailCompose,
@@ -68,9 +65,7 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
 
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(e.target.files ?? []);
-    if (selected.length > 0) {
-      onAddFiles(selected);
-    }
+    if (selected.length > 0) onAddFiles(selected);
     e.target.value = '';
   };
 
@@ -80,12 +75,10 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
     const dropped = Array.from(e.dataTransfer.files).filter((f) =>
       f.type.startsWith('image/')
     );
-    if (dropped.length > 0) {
-      onAddFiles(dropped);
-    }
+    if (dropped.length > 0) onAddFiles(dropped);
   };
 
-  const emailTooLargeHint = mode === 'gmail' && totalBytes > 24 * 1024 * 1024;
+  const emailTooLarge = mode === 'gmail' && totalBytes > 24 * 1024 * 1024;
 
   return (
     <section className="flex flex-col rounded-2xl border border-slate-200/80 bg-white p-5 sm:p-6">
@@ -94,9 +87,9 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
           <h2 className="font-display text-lg font-semibold text-slate-900">
             Select photos
           </h2>
-          <p className="mt-0.5 text-sm text-slate-600">
+          <p className="mt-0.5 text-sm text-slate-600 tabular-nums">
             {photos.length === 0
-              ? 'Add as many photos as you want from gallery or camera.'
+              ? 'Pick one or multiple images from your phone.'
               : `${photos.length} photo${photos.length === 1 ? '' : 's'} · ${formatBytes(totalBytes)}`}
           </p>
         </div>
@@ -122,7 +115,7 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Balanced
+            Fast
           </button>
         </div>
       </div>
@@ -153,20 +146,20 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
           }}
           onDragLeave={() => setIsDragging(false)}
           onDrop={handleDrop}
-          className={`mt-5 flex min-h-[260px] flex-1 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed p-8 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+          className={`mt-5 flex min-h-[240px] flex-1 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed p-8 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
             isDragging
               ? 'border-blue-600 bg-blue-50/70'
               : 'border-slate-200 bg-slate-50/60 hover:border-blue-400 hover:bg-blue-50/30'
           }`}
         >
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-50 text-blue-700">
-            <ImagePlus className="h-7 w-7" aria-hidden="true" />
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 text-blue-700">
+            <ImagePlus className="h-6 w-6" aria-hidden="true" />
           </div>
-          <p className="mt-4 font-display text-base font-semibold text-slate-900">
-            Tap to pick all photos
+          <p className="mt-3 font-display text-base font-semibold text-slate-900">
+            Tap to add photos
           </p>
           <p className="mt-1 max-w-xs text-sm text-slate-500">
-            Choose multiple JPEG, PNG, WebP, or HEIC images from your phone gallery, or drag and drop here.
+            Select all images from your gallery or drag and drop them here.
           </p>
         </div>
       ) : (
@@ -185,7 +178,7 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
             {photos.map((photo) => (
               <div
                 key={photo.id}
-                className="group relative aspect-square overflow-hidden rounded-xl bg-slate-100"
+                className="relative aspect-square overflow-hidden rounded-xl bg-slate-100"
               >
                 <img
                   src={photo.previewUrl}
@@ -218,7 +211,7 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
                   onClick={() => onRemovePhoto(photo.id)}
                   disabled={isSending}
                   aria-label={`Remove ${photo.name}`}
-                  className="absolute right-1.5 top-1.5 flex h-7 w-7 items-center justify-center rounded-full bg-slate-950/65 text-white transition-opacity hover:bg-slate-950 disabled:opacity-40"
+                  className="absolute right-1.5 top-1.5 flex h-7 w-7 items-center justify-center rounded-full bg-slate-950/65 text-white hover:bg-slate-950 disabled:opacity-40"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -229,7 +222,7 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
               type="button"
               onClick={() => inputRef.current?.click()}
               disabled={isSending}
-              className="flex aspect-square flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 text-slate-600 transition-colors hover:border-blue-500 hover:bg-blue-50/40 hover:text-blue-700 disabled:opacity-50"
+              className="flex aspect-square flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 text-slate-600 transition-colors hover:border-blue-500 hover:bg-blue-50/40 hover:text-blue-700 disabled:opacity-50"
             >
               <ImagePlus className="h-5 w-5" aria-hidden="true" />
               <span className="text-xs font-medium">Add more</span>
@@ -237,11 +230,7 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
           </div>
 
           <div className="mt-3 flex items-center justify-between text-xs text-slate-500">
-            <span className="tabular-nums">
-              {quality === 'balanced'
-                ? 'Large photos auto-resized for fast sending'
-                : 'Sending exact original files'}
-            </span>
+            <span>{quality === 'balanced' ? 'Resized for faster sending' : 'Original quality'}</span>
             <button
               type="button"
               onClick={onClearAll}
@@ -256,7 +245,7 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
       )}
 
       {progress.active && (
-        <div className="mt-5 rounded-xl border border-blue-100 bg-blue-50/70 p-4">
+        <div className="mt-4 rounded-xl border border-blue-100 bg-blue-50/70 p-4">
           <div className="flex items-center justify-between gap-3 text-xs font-medium text-slate-800">
             <span className="truncate">
               {progress.direction === 'send' ? 'Sending' : 'Receiving'} {progress.fileIndex}/{progress.totalFiles}:{' '}
@@ -272,44 +261,37 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
               style={{ width: `${progressPct}%` }}
             />
           </div>
-          <p className="mt-2 font-mono text-[11px] text-slate-600 tabular-nums">
+          <p className="mt-1.5 font-mono text-[11px] text-slate-600 tabular-nums">
             {formatBytes(progress.bytesTransferred)} / {formatBytes(progress.totalBytes)}
             <span aria-hidden="true"> · </span>
             {formatSpeed(progress.speedBps)}
-            <span aria-hidden="true"> · </span>
-            {progress.transport === 'webrtc' ? 'Direct P2P' : 'Live room relay'}
           </p>
         </div>
       )}
 
-      {emailTooLargeHint && (
+      {emailTooLarge && (
         <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-          Gmail attachments have a 25 MB limit. Switch quality to <strong>Balanced</strong> or use <strong>P2P Direct</strong> for unlimited original-size transfers.
+          Gmail attachments cap at 25 MB. Switch to <strong>Fast</strong> or use <strong>P2P Direct</strong> for unlimited sizes.
         </p>
       )}
 
       <div className="mt-5 border-t border-slate-100 pt-5">
         {mode === 'p2p' ? (
-          <div className="space-y-2.5">
-            <button
-              type="button"
-              onClick={onBeamP2P}
-              disabled={photos.length === 0 || isSending || peers.length === 0}
-              className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-5 text-sm font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
-            >
-              <Send className="h-4 w-4" aria-hidden="true" />
-              {isSending
-                ? 'Beaming photos…'
-                : photos.length === 0
-                  ? 'Select photos to send'
-                  : peers.length === 0
-                    ? 'Waiting for other phone to join…'
-                    : `Send ${photos.length} Photo${photos.length === 1 ? '' : 's'} Now`}
-            </button>
-            <p className="text-center text-xs text-slate-500">
-              Photos arrive directly inside the other phone&apos;s Photos tray with 1-tap Save to Gallery.
-            </p>
-          </div>
+          <button
+            type="button"
+            onClick={onSendP2P}
+            disabled={photos.length === 0 || isSending || connectedCount === 0}
+            className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-5 text-sm font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+          >
+            <Send className="h-4 w-4" aria-hidden="true" />
+            {isSending
+              ? 'Sending photos…'
+              : photos.length === 0
+                ? 'Select photos to send'
+                : connectedCount === 0
+                  ? 'Waiting for other phone…'
+                  : `Send ${photos.length} Photo${photos.length === 1 ? '' : 's'} Directly`}
+          </button>
         ) : (
           <div className="space-y-2.5">
             <button
@@ -328,24 +310,21 @@ export const PhotoComposer: React.FC<PhotoComposerProps> = ({
                 type="button"
                 onClick={onDownloadZip}
                 disabled={photos.length === 0 || isBuildingZip}
-                className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
               >
                 <Archive className="h-4 w-4" aria-hidden="true" />
-                {isBuildingZip ? 'Creating ZIP…' : 'Download All (ZIP)'}
+                {isBuildingZip ? 'Building ZIP…' : 'Download ZIP'}
               </button>
               <button
                 type="button"
                 onClick={onOpenGmailCompose}
                 disabled={photos.length === 0 || !isValidEmail(peerEmail)}
-                className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
               >
                 <Mail className="h-4 w-4" aria-hidden="true" />
-                Open Gmail Compose
+                Open Gmail
               </button>
             </div>
-            <p className="text-center text-xs text-slate-500">
-              On Android, Share sends all selected photos straight into Gmail or Google Photos. On desktop, download the ZIP and attach it in Gmail.
-            </p>
           </div>
         )}
       </div>

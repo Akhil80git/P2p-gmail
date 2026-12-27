@@ -38,38 +38,45 @@ export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
 }
 
-export function generateRandomRoomCode(): string {
+export function generateRandomCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const bytes = new Uint8Array(6);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
 }
 
-export async function deriveRoomCodeFromEmails(emailA: string, emailB: string): Promise<string> {
-  const pair = [normalizeEmail(emailA), normalizeEmail(emailB)].sort().join('::');
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const encoded = new TextEncoder().encode(`photobeam:${pair}`);
-    const hashBuffer = await crypto.subtle.digest('SHA-256', encoded);
-    const bytes = new Uint8Array(hashBuffer);
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    return Array.from(bytes.slice(0, 8), (b) => alphabet[b % alphabet.length]).join('');
-  }
-  let hash = 2166136261;
-  for (let i = 0; i < pair.length; i++) {
-    hash ^= pair.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `PB${Math.abs(hash).toString(36).toUpperCase().slice(0, 6)}`;
+async function sha256Short(input: string, len = 12): Promise<string> {
+  const encoded = new TextEncoder().encode(input);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', encoded);
+  const bytes = new Uint8Array(hashBuffer);
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  return Array.from(bytes.slice(0, len), (b) => alphabet[b % alphabet.length]).join('');
+}
+
+export async function deriveDirectedPeerIds(
+  myEmail: string,
+  peerEmail: string
+): Promise<{ myPeerId: string; targetPeerId: string; pairCode: string }> {
+  const a = normalizeEmail(myEmail);
+  const b = normalizeEmail(peerEmail);
+  const myHash = await sha256Short(`photobeam-v2:${a}->${b}`, 14);
+  const targetHash = await sha256Short(`photobeam-v2:${b}->${a}`, 14);
+  const pairCode = (await sha256Short(`photobeam-code:${[a, b].sort().join('::')}`, 6)).toUpperCase();
+  return {
+    myPeerId: `pb-${myHash}`,
+    targetPeerId: `pb-${targetHash}`,
+    pairCode,
+  };
 }
 
 export function getDeviceLabel(): string {
   if (typeof navigator === 'undefined') return 'Browser';
   const ua = navigator.userAgent;
-  if (/Android/i.test(ua)) return 'Android Phone';
+  if (/Android/i.test(ua)) return 'Android';
   if (/iPhone/i.test(ua)) return 'iPhone';
   if (/iPad/i.test(ua)) return 'iPad';
   if (/Mac/i.test(ua)) return 'Mac';
-  if (/Windows/i.test(ua)) return 'Windows PC';
+  if (/Windows/i.test(ua)) return 'Windows';
   if (/Linux/i.test(ua)) return 'Linux';
   return 'Web Device';
 }
@@ -90,7 +97,6 @@ export async function prepareFileForTransfer(file: File, quality: QualityMode): 
   if (quality === 'original' || !file.type.startsWith('image/') || file.type === 'image/gif') {
     return file;
   }
-  // Only compress files larger than 450 KB in balanced mode
   if (file.size < 450 * 1024) {
     return file;
   }
@@ -133,26 +139,6 @@ export async function prepareFileForTransfer(file: File, quality: QualityMode): 
     };
     img.src = url;
   });
-}
-
-export function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-export function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(base64);
-  const buffer = new ArrayBuffer(binary.length);
-  const bytes = new Uint8Array(buffer);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
 }
 
 export function downloadBlob(blob: Blob, filename: string) {
@@ -228,19 +214,18 @@ export function buildGmailComposeHref(
   fromEmail: string,
   count: number,
   totalSizeText: string,
-  roomCode: string
+  connectUrl: string
 ): string {
   const subject = encodeURIComponent(
     `${count} photo${count === 1 ? '' : 's'} sent with PhotoBeam`
   );
-  const pairUrl = `${window.location.origin}/?room=${encodeURIComponent(roomCode)}`;
   const bodyLines = [
     `Hi,`,
     ``,
     `I am sharing ${count} photo${count === 1 ? '' : 's'} (${totalSizeText}) with you${fromEmail ? ` from ${fromEmail}` : ''}.`,
     ``,
-    `Attach the downloaded PhotoBeam ZIP file to this email, or tap the link below while both phones are open to receive full-quality photos directly:`,
-    pairUrl,
+    `Attach the downloaded PhotoBeam ZIP file to this email, or open this link to connect directly:`,
+    connectUrl,
   ];
   const body = encodeURIComponent(bodyLines.join('\n'));
   const to = encodeURIComponent(normalizeEmail(toEmail));

@@ -175,8 +175,7 @@ export const PhotosTray: React.FC<PhotosTrayProps> = ({
             <div className="min-w-0">
               <p className="truncate text-sm font-semibold">{selected.name}</p>
               <p className="text-xs text-slate-300 tabular-nums">
-                From {selected.senderEmail} · {formatBytes(selected.size)} ·{' '}
-                {selected.transport === 'webrtc' ? 'Direct P2P' : 'Live relay'}
+                From {selected.senderEmail} · {formatBytes(selected.size)} · Direct P2P
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">

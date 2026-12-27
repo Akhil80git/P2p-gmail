@@ -4,17 +4,15 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { WifiOff, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { BottomNav } from './components/BottomNav';
 import { HistoryView } from './components/HistoryView';
-import { InstallView } from './components/InstallView';
 import { PairPanel } from './components/PairPanel';
 import { PhotoComposer } from './components/PhotoComposer';
 import { PhotosTray } from './components/PhotosTray';
 import { QrModal } from './components/QrModal';
 import { TopNav } from './components/TopNav';
 import { useP2PTransfer } from './hooks/useP2PTransfer';
-import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import type {
   AppTab,
   HistoryRecord,
@@ -27,10 +25,10 @@ import type {
 import {
   buildGmailComposeHref,
   buildZipFromBlobs,
-  deriveRoomCodeFromEmails,
+  deriveDirectedPeerIds,
   downloadBlob,
   formatBytes,
-  generateRandomRoomCode,
+  generateRandomCode,
   isValidEmail,
   normalizeEmail,
   receivedToFile,
@@ -45,11 +43,10 @@ const STORAGE_KEYS = {
   autoSave: 'photobeam_auto_save',
 };
 
-function readJsonStorage<T>(key: string, fallback: T): T {
+function readStorage<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
+    return raw ? (JSON.parse(raw) as T) : fallback;
   } catch {
     return fallback;
   }
@@ -58,6 +55,12 @@ function readJsonStorage<T>(key: string, fallback: T): T {
 interface ToastState {
   message: string;
   tone: 'info' | 'success' | 'error';
+}
+
+interface ActiveSession {
+  myPeerId: string;
+  targetPeerId?: string;
+  pairCode: string;
 }
 
 export default function App() {
@@ -80,22 +83,29 @@ export default function App() {
     }
   });
 
-  const [roomCode, setRoomCode] = useState<string>(() => {
-    if (typeof window === 'undefined') return '';
+  const [session, setSession] = useState<ActiveSession | null>(() => {
+    if (typeof window === 'undefined') return null;
     const params = new URLSearchParams(window.location.search);
-    const fromUrl = params.get('room');
-    return fromUrl ? fromUrl.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24) : '';
+    const connectTo = params.get('connect');
+    if (connectTo && /^pb-[a-z0-9-]+$/i.test(connectTo)) {
+      const code = generateRandomCode();
+      return {
+        myPeerId: `pb-g-${code.toLowerCase()}-${Date.now().toString(36).slice(-4)}`,
+        targetPeerId: connectTo,
+        pairCode: params.get('code') || code,
+      };
+    }
+    return null;
   });
-  const [customCodeInput, setCustomCodeInput] = useState('');
 
   const [savedPairs, setSavedPairs] = useState<SavedPair[]>(() =>
-    readJsonStorage<SavedPair[]>(STORAGE_KEYS.savedPairs, [])
+    readStorage<SavedPair[]>(STORAGE_KEYS.savedPairs, [])
   );
   const [history, setHistory] = useState<HistoryRecord[]>(() =>
-    readJsonStorage<HistoryRecord[]>(STORAGE_KEYS.history, [])
+    readStorage<HistoryRecord[]>(STORAGE_KEYS.history, [])
   );
   const [autoSave, setAutoSave] = useState<boolean>(() =>
-    readJsonStorage<boolean>(STORAGE_KEYS.autoSave, false)
+    readStorage<boolean>(STORAGE_KEYS.autoSave, false)
   );
 
   const [queuedPhotos, setQueuedPhotos] = useState<QueuedPhoto[]>([]);
@@ -109,15 +119,10 @@ export default function App() {
   const autoSaveRef = useRef(autoSave);
   autoSaveRef.current = autoSave;
 
-  const isOnline = useOnlineStatus();
-  const { isInstallable, isInstalled, isIOS, isAndroid, install } = usePWAInstall();
-
   const showNotice = useCallback((message: string, tone: ToastState['tone'] = 'info') => {
     setToast({ message, tone });
-    if (toastTimerRef.current !== null) {
-      clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 4200);
+    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3800);
   }, []);
 
   useEffect(() => {
@@ -126,12 +131,11 @@ export default function App() {
     };
   }, []);
 
-  // Persist user preferences and records
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.myEmail, myEmail);
     } catch {
-      // ignore storage errors
+      // ignore
     }
   }, [myEmail]);
 
@@ -145,7 +149,7 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.savedPairs, JSON.stringify(savedPairs.slice(0, 12)));
+      localStorage.setItem(STORAGE_KEYS.savedPairs, JSON.stringify(savedPairs.slice(0, 10)));
     } catch {
       // ignore
     }
@@ -153,7 +157,7 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.history, JSON.stringify(history.slice(0, 80)));
+      localStorage.setItem(STORAGE_KEYS.history, JSON.stringify(history.slice(0, 60)));
     } catch {
       // ignore
     }
@@ -168,21 +172,18 @@ export default function App() {
   }, [autoSave]);
 
   const appendHistory = useCallback((record: Omit<HistoryRecord, 'id' | 'timestamp'>) => {
-    const entry: HistoryRecord = {
-      ...record,
-      id: crypto.randomUUID(),
-      timestamp: Date.now(),
-    };
-    setHistory((prev) => [entry, ...prev].slice(0, 80));
+    setHistory((prev) =>
+      [{ ...record, id: crypto.randomUUID(), timestamp: Date.now() }, ...prev].slice(0, 60)
+    );
   }, []);
 
-  const rememberPair = useCallback((fromEmail: string, toEmail: string) => {
-    const from = normalizeEmail(fromEmail);
-    const to = normalizeEmail(toEmail);
-    if (!isValidEmail(from) || !isValidEmail(to)) return;
+  const rememberPair = useCallback((from: string, to: string) => {
+    const a = normalizeEmail(from);
+    const b = normalizeEmail(to);
+    if (!isValidEmail(a) || !isValidEmail(b)) return;
     setSavedPairs((prev) => {
-      const next = prev.filter((p) => !(p.myEmail === from && p.peerEmail === to));
-      return [{ myEmail: from, peerEmail: to, lastUsed: Date.now() }, ...next].slice(0, 10);
+      const next = prev.filter((p) => !(p.myEmail === a && p.peerEmail === b));
+      return [{ myEmail: a, peerEmail: b, lastUsed: Date.now() }, ...next].slice(0, 10);
     });
   }, []);
 
@@ -197,135 +198,121 @@ export default function App() {
   }, []);
 
   const handleBatchSent = useCallback(
-    (info: {
-      fileCount: number;
-      totalBytes: number;
-      transport: 'webrtc' | 'relay';
-      sampleNames: string[];
-      peerEmail: string;
-    }) => {
+    (info: { fileCount: number; totalBytes: number; sampleNames: string[]; peerEmail: string }) => {
       appendHistory({
         direction: 'sent',
-        mode: info.transport === 'webrtc' ? 'p2p-webrtc' : 'p2p-relay',
+        mode: 'p2p',
         myEmail: normalizeEmail(myEmail),
         peerEmail: normalizeEmail(peerEmail) || info.peerEmail,
-        roomCode,
+        pairCode: session?.pairCode || '',
         fileCount: info.fileCount,
         totalBytes: info.totalBytes,
         sampleNames: info.sampleNames,
       });
     },
-    [appendHistory, myEmail, peerEmail, roomCode]
+    [appendHistory, myEmail, peerEmail, session?.pairCode]
   );
 
   const handleBatchReceived = useCallback(
-    (info: {
-      fileCount: number;
-      totalBytes: number;
-      transport: 'webrtc' | 'relay';
-      sampleNames: string[];
-      senderEmail: string;
-    }) => {
+    (info: { fileCount: number; totalBytes: number; sampleNames: string[]; senderEmail: string }) => {
       appendHistory({
         direction: 'received',
-        mode: info.transport === 'webrtc' ? 'p2p-webrtc' : 'p2p-relay',
+        mode: 'p2p',
         myEmail: normalizeEmail(myEmail),
         peerEmail: info.senderEmail || normalizeEmail(peerEmail),
-        roomCode,
+        pairCode: session?.pairCode || '',
         fileCount: info.fileCount,
         totalBytes: info.totalBytes,
         sampleNames: info.sampleNames,
       });
       showNotice(
-        `${info.fileCount} photo${info.fileCount === 1 ? '' : 's'} arrived. Open Photos to save to your gallery.`,
+        `${info.fileCount} photo${info.fileCount === 1 ? '' : 's'} received! Tap Save All to Photos.`,
         'success'
       );
       setActiveTab('photos');
     },
-    [appendHistory, myEmail, peerEmail, roomCode, showNotice]
+    [appendHistory, myEmail, peerEmail, session?.pairCode, showNotice]
   );
 
-  const { socketState, peers, hasDirectWebRTC, isSending, progress, sendPhotos } =
-    useP2PTransfer({
-      roomId: roomCode,
-      myEmail,
-      onPhotoReceived: handlePhotoReceived,
-      onBatchSent: handleBatchSent,
-      onBatchReceived: handleBatchReceived,
-      onNotice: showNotice,
-    });
+  const {
+    brokerState,
+    activePeerId,
+    peers,
+    connectedCount,
+    isSending,
+    progress,
+    sendPhotos,
+  } = useP2PTransfer({
+    session,
+    myEmail,
+    onPhotoReceived: handlePhotoReceived,
+    onBatchSent: handleBatchSent,
+    onBatchReceived: handleBatchReceived,
+    onNotice: showNotice,
+  });
 
   const shareUrl = useMemo(() => {
-    if (!roomCode || typeof window === 'undefined') return '';
-    return `${window.location.origin}/?room=${encodeURIComponent(roomCode)}`;
-  }, [roomCode]);
+    if (!activePeerId || typeof window === 'undefined') return '';
+    const codeParam = session?.pairCode ? `&code=${encodeURIComponent(session.pairCode)}` : '';
+    return `${window.location.origin}/?connect=${encodeURIComponent(activePeerId)}${codeParam}`;
+  }, [activePeerId, session?.pairCode]);
 
-  const handleJoinByEmails = useCallback(async () => {
-    if (!isValidEmail(myEmail) || !isValidEmail(peerEmail)) {
-      showNotice('Enter valid Gmail addresses for both sender and receiver.', 'error');
-      return;
-    }
-    const derived = await deriveRoomCodeFromEmails(myEmail, peerEmail);
-    setRoomCode(derived);
-    rememberPair(myEmail, peerEmail);
-    showNotice(`Private room ${derived} ready for both phones.`, 'success');
-  }, [myEmail, peerEmail, rememberPair, showNotice]);
+  const connectWithEmails = useCallback(
+    async (from: string, to: string) => {
+      if (!isValidEmail(from) || !isValidEmail(to)) {
+        showNotice('Enter valid Gmail addresses for both phones.', 'error');
+        return;
+      }
+      const derived = await deriveDirectedPeerIds(from, to);
+      setSession(derived);
+      rememberPair(from, to);
+      showNotice(`Ready! Pair code ${derived.pairCode}.`, 'success');
+    },
+    [rememberPair, showNotice]
+  );
 
-  const handleGenerateNewCode = useCallback(() => {
-    const code = generateRandomRoomCode();
-    setRoomCode(code);
-    showNotice(`Room ${code} opened. Share the link or QR code to pair.`, 'info');
-  }, [showNotice]);
-
-  const handleJoinCustomCode = useCallback(() => {
-    const clean = customCodeInput.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
-    if (clean.length < 4) {
-      showNotice('Enter at least 4 characters for a room code.', 'error');
-      return;
-    }
-    setRoomCode(clean);
-    setCustomCodeInput('');
-    showNotice(`Joining room ${clean}.`, 'info');
-  }, [customCodeInput, showNotice]);
-
-  const handleDisconnectRoom = useCallback(() => {
-    setRoomCode('');
-    if (typeof window !== 'undefined' && window.location.search.includes('room=')) {
+  const handleDisconnect = useCallback(() => {
+    setSession(null);
+    if (typeof window !== 'undefined' && window.location.search.includes('connect=')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
-    showNotice('Left pairing room.', 'info');
-  }, [showNotice]);
+  }, []);
 
   const handleCopyLink = useCallback(async () => {
     if (!shareUrl) return;
     try {
       await navigator.clipboard.writeText(shareUrl);
       setCopiedLink(true);
-      showNotice('Invite link copied.', 'success');
+      showNotice('Direct pair link copied.', 'success');
       window.setTimeout(() => setCopiedLink(false), 2000);
     } catch {
-      showNotice(`Share room code: ${roomCode}`, 'info');
+      showNotice('Could not copy link. Share the QR code instead.', 'error');
     }
-  }, [shareUrl, roomCode, showNotice]);
+  }, [shareUrl, showNotice]);
 
-  const handleAddFiles = useCallback((files: File[]) => {
-    const imageFiles = files.filter((f) => f.type.startsWith('image/'));
-    if (imageFiles.length === 0) {
-      showNotice('Please select image files (JPG, PNG, WebP, HEIC).', 'error');
-      return;
-    }
-    const next: QueuedPhoto[] = imageFiles.map((file) => ({
-      id: crypto.randomUUID(),
-      file,
-      name: file.name,
-      size: file.size,
-      type: file.type,
-      previewUrl: URL.createObjectURL(file),
-      status: 'ready',
-      progress: 0,
-    }));
-    setQueuedPhotos((prev) => [...prev, ...next]);
-  }, [showNotice]);
+  const handleAddFiles = useCallback(
+    (files: File[]) => {
+      const imgs = files.filter((f) => f.type.startsWith('image/'));
+      if (imgs.length === 0) {
+        showNotice('Select image files only.', 'error');
+        return;
+      }
+      setQueuedPhotos((prev) => [
+        ...prev,
+        ...imgs.map((file) => ({
+          id: crypto.randomUUID(),
+          file,
+          name: file.name,
+          size: file.size,
+          type: file.type,
+          previewUrl: URL.createObjectURL(file),
+          status: 'ready' as const,
+          progress: 0,
+        })),
+      ]);
+    },
+    [showNotice]
+  );
 
   const handleRemovePhoto = useCallback((id: string) => {
     setQueuedPhotos((prev) => {
@@ -337,7 +324,7 @@ export default function App() {
 
   const handleClearQueued = useCallback(() => {
     setQueuedPhotos((prev) => {
-      for (const item of prev) URL.revokeObjectURL(item.previewUrl);
+      for (const p of prev) URL.revokeObjectURL(p.previewUrl);
       return [];
     });
   }, []);
@@ -345,20 +332,18 @@ export default function App() {
   const handleUpdateQueuedStatus = useCallback(
     (id: string, status: QueuedPhoto['status'], pct: number) => {
       setQueuedPhotos((prev) =>
-        prev.map((item) =>
-          item.id === id ? { ...item, status, progress: pct } : item
-        )
+        prev.map((item) => (item.id === id ? { ...item, status, progress: pct } : item))
       );
     },
     []
   );
 
-  const handleBeamP2P = useCallback(async () => {
+  const handleSendP2P = useCallback(async () => {
     if (queuedPhotos.length === 0) return;
     await sendPhotos(queuedPhotos, quality, peerEmail, handleUpdateQueuedStatus);
   }, [queuedPhotos, sendPhotos, quality, peerEmail, handleUpdateQueuedStatus]);
 
-  const handleShareNativeFromComposer = useCallback(async () => {
+  const handleShareNative = useCallback(async () => {
     if (queuedPhotos.length === 0) return;
     const files = queuedPhotos.map((p) => p.file);
     const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
@@ -366,7 +351,7 @@ export default function App() {
       files,
       `PhotoBeam — ${files.length} photo${files.length === 1 ? '' : 's'}`,
       peerEmail
-        ? `Sharing ${files.length} photo${files.length === 1 ? '' : 's'} with ${normalizeEmail(peerEmail)}`
+        ? `Sharing ${files.length} photo${files.length === 1 ? '' : 's'} to ${normalizeEmail(peerEmail)}`
         : `Sharing ${files.length} photo${files.length === 1 ? '' : 's'}`
     );
 
@@ -376,30 +361,26 @@ export default function App() {
         direction: 'sent',
         mode: 'gmail-share',
         myEmail: normalizeEmail(myEmail),
-        peerEmail: normalizeEmail(peerEmail) || 'Share sheet',
-        roomCode,
+        peerEmail: normalizeEmail(peerEmail) || 'Share Sheet',
+        pairCode: session?.pairCode || '',
         fileCount: files.length,
         totalBytes,
         sampleNames: files.slice(0, 4).map((f) => f.name),
       });
-      showNotice('Photos handed off to your share app.', 'success');
+      showNotice('Photos sent to share sheet.', 'success');
     } else if (result === 'unsupported') {
-      showNotice(
-        'Direct app share is supported on mobile browsers. Use Download All (ZIP) + Open Gmail Compose below.',
-        'info'
-      );
+      showNotice('Use Download ZIP + Open Gmail on desktop browsers.', 'info');
     }
-  }, [queuedPhotos, peerEmail, myEmail, roomCode, rememberPair, appendHistory, showNotice]);
+  }, [queuedPhotos, peerEmail, myEmail, session?.pairCode, rememberPair, appendHistory, showNotice]);
 
   const handleDownloadComposerZip = useCallback(async () => {
     if (queuedPhotos.length === 0) return;
     setIsBuildingZip(true);
     try {
-      const zipBlob = await buildZipFromBlobs(
+      const zip = await buildZipFromBlobs(
         queuedPhotos.map((p) => ({ name: p.name, blob: p.file }))
       );
-      const stamp = new Date().toISOString().slice(0, 10);
-      downloadBlob(zipBlob, `PhotoBeam_${queuedPhotos.length}_photos_${stamp}.zip`);
+      downloadBlob(zip, `PhotoBeam_${queuedPhotos.length}_photos.zip`);
       const totalBytes = queuedPhotos.reduce((sum, p) => sum + p.size, 0);
       rememberPair(myEmail, peerEmail);
       appendHistory({
@@ -407,100 +388,83 @@ export default function App() {
         mode: 'zip-pack',
         myEmail: normalizeEmail(myEmail),
         peerEmail: normalizeEmail(peerEmail) || 'ZIP download',
-        roomCode,
+        pairCode: session?.pairCode || '',
         fileCount: queuedPhotos.length,
         totalBytes,
         sampleNames: queuedPhotos.slice(0, 4).map((p) => p.name),
       });
-      showNotice('ZIP bundle downloaded. Attach it in Gmail or share directly.', 'success');
+      showNotice('ZIP downloaded — attach in Gmail.', 'success');
     } catch {
-      showNotice('Could not create ZIP bundle. Try fewer photos at once.', 'error');
+      showNotice('Could not build ZIP file.', 'error');
     } finally {
       setIsBuildingZip(false);
     }
-  }, [queuedPhotos, myEmail, peerEmail, roomCode, rememberPair, appendHistory, showNotice]);
+  }, [queuedPhotos, myEmail, peerEmail, session?.pairCode, rememberPair, appendHistory, showNotice]);
 
   const handleOpenGmailCompose = useCallback(() => {
     if (!isValidEmail(peerEmail)) {
-      showNotice('Enter a valid receiver Gmail address first.', 'error');
+      showNotice('Enter receiver Gmail first.', 'error');
       return;
     }
     const totalBytes = queuedPhotos.reduce((sum, p) => sum + p.size, 0);
-    const activeCode = roomCode || generateRandomRoomCode();
-    if (!roomCode) setRoomCode(activeCode);
-    rememberPair(myEmail, peerEmail);
-
+    const link = shareUrl || window.location.origin;
     const href = buildGmailComposeHref(
       peerEmail,
       myEmail,
       queuedPhotos.length,
       formatBytes(totalBytes),
-      activeCode
+      link
     );
     const a = document.createElement('a');
     a.href = href;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    showNotice('Opened email compose. Attach your downloaded photos or ZIP.', 'info');
-  }, [peerEmail, myEmail, queuedPhotos, roomCode, rememberPair, showNotice]);
+  }, [peerEmail, myEmail, queuedPhotos, shareUrl, showNotice]);
 
-  const handleSaveOneReceived = useCallback(
+  const handleSaveOne = useCallback(
     (photo: ReceivedPhoto) => {
       downloadBlob(photo.blob, photo.name);
       setReceivedPhotos((prev) =>
         prev.map((p) => (p.id === photo.id ? { ...p, saved: true } : p))
       );
-      showNotice(`Saved ${photo.name}.`, 'success');
     },
-    [showNotice]
+    []
   );
 
   const handleSaveAllToPhotos = useCallback(async () => {
     if (receivedPhotos.length === 0) return;
-    const files = receivedPhotos.map(receivedToFile);
-    const shareResult = await shareFilesNative(
-      files,
-      `Save ${files.length} photo${files.length === 1 ? '' : 's'} to Photos`,
+    const result = await shareFilesNative(
+      receivedPhotos.map(receivedToFile),
+      `Save ${receivedPhotos.length} photos`,
       'Received via PhotoBeam'
     );
-
-    if (shareResult === 'shared') {
+    if (result === 'shared') {
       setReceivedPhotos((prev) => prev.map((p) => ({ ...p, saved: true })));
-      showNotice('Shared all photos to your gallery app.', 'success');
+      showNotice('All photos shared to your gallery.', 'success');
       return;
     }
-    if (shareResult === 'cancelled') {
-      return;
-    }
+    if (result === 'cancelled') return;
 
-    // Desktop / non-share-sheet fallback: sequential downloads with slight spacing
-    for (let i = 0; i < receivedPhotos.length; i++) {
-      const photo = receivedPhotos[i];
-      window.setTimeout(() => {
-        downloadBlob(photo.blob, photo.name);
-      }, i * 260);
-    }
+    receivedPhotos.forEach((photo, idx) => {
+      window.setTimeout(() => downloadBlob(photo.blob, photo.name), idx * 240);
+    });
     setReceivedPhotos((prev) => prev.map((p) => ({ ...p, saved: true })));
-    showNotice(
-      `Downloading ${receivedPhotos.length} photo${receivedPhotos.length === 1 ? '' : 's'} to your device.`,
-      'success'
-    );
+    showNotice(`Downloading ${receivedPhotos.length} photos.`, 'success');
   }, [receivedPhotos, showNotice]);
 
   const handleDownloadReceivedZip = useCallback(async () => {
     if (receivedPhotos.length === 0) return;
     setIsBuildingZip(true);
     try {
-      const zipBlob = await buildZipFromBlobs(
+      const zip = await buildZipFromBlobs(
         receivedPhotos.map((p) => ({ name: p.name, blob: p.blob }))
       );
-      const stamp = new Date().toISOString().slice(0, 10);
-      downloadBlob(zipBlob, `PhotoBeam_Received_${receivedPhotos.length}_${stamp}.zip`);
+      downloadBlob(zip, `PhotoBeam_Received_${receivedPhotos.length}.zip`);
       setReceivedPhotos((prev) => prev.map((p) => ({ ...p, saved: true })));
-      showNotice('Saved all received photos as a ZIP.', 'success');
+      showNotice('ZIP downloaded.', 'success');
     } catch {
-      showNotice('Could not build ZIP file.', 'error');
+      showNotice('Could not create ZIP.', 'error');
     } finally {
       setIsBuildingZip(false);
     }
@@ -508,45 +472,34 @@ export default function App() {
 
   const handleClearReceived = useCallback(() => {
     setReceivedPhotos((prev) => {
-      for (const item of prev) URL.revokeObjectURL(item.url);
+      for (const p of prev) URL.revokeObjectURL(p.url);
       return [];
     });
   }, []);
 
   const handleApplySavedPair = useCallback(
-    async (pair: SavedPair) => {
+    (pair: SavedPair) => {
       setMyEmail(pair.myEmail);
       setPeerEmail(pair.peerEmail);
       if (mode === 'p2p') {
-        const derived = await deriveRoomCodeFromEmails(pair.myEmail, pair.peerEmail);
-        setRoomCode(derived);
-        showNotice(`Reconnected pair room ${derived}.`, 'success');
+        void connectWithEmails(pair.myEmail, pair.peerEmail);
       }
     },
-    [mode, showNotice]
+    [mode, connectWithEmails]
   );
 
-  const handleReconnectFromHistory = useCallback(
-    (record: HistoryRecord) => {
-      if (record.myEmail) setMyEmail(record.myEmail);
-      if (record.peerEmail && record.peerEmail.includes('@')) {
-        setPeerEmail(record.peerEmail);
-      }
-      if (record.roomCode) setRoomCode(record.roomCode);
-      setMode(record.mode === 'gmail-share' || record.mode === 'zip-pack' ? 'gmail' : 'p2p');
+  const handleReconnectHistory = useCallback(
+    (rec: HistoryRecord) => {
+      if (rec.myEmail) setMyEmail(rec.myEmail);
+      if (rec.peerEmail && rec.peerEmail.includes('@')) setPeerEmail(rec.peerEmail);
+      setMode(rec.mode === 'p2p' ? 'p2p' : 'gmail');
       setActiveTab('transfer');
+      if (rec.mode === 'p2p' && isValidEmail(rec.myEmail) && isValidEmail(rec.peerEmail)) {
+        void connectWithEmails(rec.myEmail, rec.peerEmail);
+      }
     },
-    []
+    [connectWithEmails]
   );
-
-  const handleInstallClick = useCallback(async () => {
-    const outcome = await install();
-    if (outcome === 'accepted') {
-      showNotice('PhotoBeam installed on your device.', 'success');
-    } else if (outcome === 'unavailable') {
-      setActiveTab('install');
-    }
-  }, [install, showNotice]);
 
   return (
     <div className="min-h-screen bg-[#F5F7FA] text-slate-900">
@@ -554,21 +507,23 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         receivedCount={receivedPhotos.length}
-        isInstallable={isInstallable}
-        isInstalled={isInstalled}
-        onInstallClick={handleInstallClick}
+        onNewTransfer={() => {
+          handleDisconnect();
+          handleClearQueued();
+          setActiveTab('transfer');
+        }}
       />
 
-      <main className="mx-auto max-w-6xl px-4 pb-24 pt-6 sm:px-6 sm:pt-8 lg:pb-12">
+      <main className="mx-auto max-w-5xl px-4 pb-24 pt-6 sm:px-6 sm:pb-12 sm:pt-8">
         {activeTab === 'transfer' && (
           <div className="space-y-6">
             <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
               <div>
                 <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">
-                  Send photos directly
+                  Fast P2P photo transfer
                 </h1>
                 <p className="mt-1 text-sm text-slate-600">
-                  Pair both Gmail addresses to transfer full-quality images peer-to-peer, or bundle for Gmail and Android Share.
+                  Enter both Gmail addresses to send images directly device-to-device or share straight to Gmail &amp; Photos.
                 </p>
               </div>
               {receivedPhotos.length > 0 && (
@@ -591,19 +546,16 @@ export default function App() {
                   peerEmail={peerEmail}
                   onMyEmailChange={setMyEmail}
                   onPeerEmailChange={setPeerEmail}
-                  roomCode={roomCode}
-                  customCodeInput={customCodeInput}
-                  onCustomCodeInputChange={setCustomCodeInput}
-                  onJoinByEmails={handleJoinByEmails}
-                  onJoinCustomCode={handleJoinCustomCode}
-                  onGenerateNewCode={handleGenerateNewCode}
-                  onDisconnectRoom={handleDisconnectRoom}
+                  pairCode={session?.pairCode || ''}
+                  isActiveSession={!!session}
+                  brokerState={brokerState}
+                  peers={peers}
+                  connectedCount={connectedCount}
+                  onConnect={() => void connectWithEmails(myEmail, peerEmail)}
+                  onDisconnect={handleDisconnect}
                   onOpenQr={() => setQrOpen(true)}
                   onCopyLink={handleCopyLink}
                   copiedLink={copiedLink}
-                  socketState={socketState}
-                  peers={peers}
-                  hasDirectWebRTC={hasDirectWebRTC}
                   savedPairs={savedPairs}
                   onApplySavedPair={handleApplySavedPair}
                 />
@@ -618,15 +570,13 @@ export default function App() {
                   onAddFiles={handleAddFiles}
                   onRemovePhoto={handleRemovePhoto}
                   onClearAll={handleClearQueued}
-                  peers={peers}
-                  myEmail={myEmail}
+                  connectedCount={connectedCount}
                   peerEmail={peerEmail}
-                  roomCode={roomCode}
                   isSending={isSending}
                   progress={progress}
-                  onBeamP2P={handleBeamP2P}
-                  onShareNative={handleShareNativeFromComposer}
-                  onDownloadZip={handleDownloadComposerZip}
+                  onSendP2P={() => void handleSendP2P()}
+                  onShareNative={() => void handleShareNative()}
+                  onDownloadZip={() => void handleDownloadComposerZip()}
                   onOpenGmailCompose={handleOpenGmailCompose}
                   isBuildingZip={isBuildingZip}
                 />
@@ -640,9 +590,9 @@ export default function App() {
             photos={receivedPhotos}
             autoSave={autoSave}
             onToggleAutoSave={setAutoSave}
-            onSaveOne={handleSaveOneReceived}
-            onSaveAllToPhotos={handleSaveAllToPhotos}
-            onDownloadZip={handleDownloadReceivedZip}
+            onSaveOne={handleSaveOne}
+            onSaveAllToPhotos={() => void handleSaveAllToPhotos()}
+            onDownloadZip={() => void handleDownloadReceivedZip()}
             onClearAll={handleClearReceived}
             onGoToTransfer={() => setActiveTab('transfer')}
             isBuildingZip={isBuildingZip}
@@ -652,21 +602,11 @@ export default function App() {
         {activeTab === 'history' && (
           <HistoryView
             records={history}
-            onReconnect={handleReconnectFromHistory}
+            onReconnect={handleReconnectHistory}
             onClearHistory={() => {
               setHistory([]);
-              showNotice('Transfer history cleared.', 'info');
+              showNotice('History cleared.', 'info');
             }}
-          />
-        )}
-
-        {activeTab === 'install' && (
-          <InstallView
-            isInstallable={isInstallable}
-            isInstalled={isInstalled}
-            isIOS={isIOS}
-            isAndroid={isAndroid}
-            onInstall={handleInstallClick}
           />
         )}
       </main>
@@ -679,28 +619,18 @@ export default function App() {
 
       <QrModal
         open={qrOpen}
-        roomCode={roomCode}
+        roomCode={session?.pairCode || ''}
         shareUrl={shareUrl}
         onClose={() => setQrOpen(false)}
         onCopyLink={handleCopyLink}
         copied={copiedLink}
       />
 
-      {!isOnline && (
-        <div
-          role="status"
-          className="fixed bottom-20 left-4 right-4 z-50 mx-auto flex max-w-md items-center justify-center gap-2 rounded-xl bg-amber-600 px-4 py-2.5 text-xs font-semibold text-white shadow-lg lg:bottom-6"
-        >
-          <WifiOff className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>Offline — cached app ready; reconnect to pair phones.</span>
-        </div>
-      )}
-
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-20 left-4 right-4 z-50 mx-auto flex max-w-md items-center justify-between gap-3 rounded-xl px-4 py-3 text-sm font-medium text-white shadow-lg lg:bottom-6 ${
+          className={`fixed bottom-20 left-4 right-4 z-50 mx-auto flex max-w-md items-center justify-between gap-3 rounded-xl px-4 py-3 text-sm font-medium text-white shadow-lg sm:bottom-6 ${
             toast.tone === 'error'
               ? 'bg-rose-700'
               : toast.tone === 'success'

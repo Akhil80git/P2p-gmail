@@ -13,14 +13,12 @@ type HistoryFilter = 'all' | 'sent' | 'received';
 
 function modeLabel(mode: HistoryRecord['mode']): string {
   switch (mode) {
-    case 'p2p-webrtc':
-      return 'Direct P2P';
-    case 'p2p-relay':
-      return 'Live relay';
+    case 'p2p':
+      return 'P2P Direct';
     case 'gmail-share':
-      return 'Gmail share';
+      return 'Gmail Share';
     case 'zip-pack':
-      return 'ZIP bundle';
+      return 'ZIP';
   }
 }
 
@@ -44,45 +42,43 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       <div className="flex flex-col gap-4 rounded-2xl border border-slate-200/80 bg-white p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900">
-            Transfer History
+            History
           </h1>
           <p className="mt-1 text-sm text-slate-600 tabular-nums">
             {records.length === 0
-              ? 'Stored privately on this device.'
-              : `${totalFiles} photo${totalFiles === 1 ? '' : 's'} · ${formatBytes(totalTransferredBytes)} total · saved on this device`}
+              ? 'Stored privately in your browser.'
+              : `${totalFiles} photo${totalFiles === 1 ? '' : 's'} · ${formatBytes(totalTransferredBytes)} total`}
           </p>
         </div>
 
-        <div className="flex items-center gap-3 self-start sm:self-auto">
-          <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
-            {(['all', 'sent', 'received'] as HistoryFilter[]).map((key) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setFilter(key)}
-                className={`min-h-[36px] rounded-lg px-3 text-xs font-semibold capitalize transition-colors whitespace-nowrap ${
-                  filter === key
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {key}
-              </button>
-            ))}
-          </div>
+        <div className="flex items-center gap-1 self-start rounded-xl bg-slate-100 p-1 sm:self-auto">
+          {(['all', 'sent', 'received'] as HistoryFilter[]).map((key) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFilter(key)}
+              className={`min-h-[36px] rounded-lg px-3 text-xs font-semibold capitalize transition-colors whitespace-nowrap ${
+                filter === key
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {key}
+            </button>
+          ))}
         </div>
       </div>
 
       {filtered.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200/80 bg-white px-6 py-16 text-center">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
-            <Clock className="h-7 w-7" aria-hidden="true" />
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200/80 bg-white px-6 py-14 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
+            <Clock className="h-6 w-6" aria-hidden="true" />
           </div>
-          <h2 className="mt-4 font-display text-lg font-semibold text-slate-900">
+          <h2 className="mt-4 font-display text-base font-semibold text-slate-900">
             No {filter === 'all' ? '' : `${filter} `}transfers yet
           </h2>
-          <p className="mt-1 max-w-sm text-sm text-slate-600">
-            Every batch you send or receive via P2P, Gmail share, or ZIP bundle is logged locally so you can re-pair quickly.
+          <p className="mt-1 max-w-xs text-sm text-slate-600">
+            Sent and received photo batches appear here so you can re-pair quickly.
           </p>
         </div>
       ) : (
@@ -95,23 +91,23 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   key={rec.id}
                   className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5"
                 >
-                  <div className="flex min-w-0 items-center gap-3.5">
+                  <div className="flex min-w-0 items-center gap-3">
                     <div
-                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
                         isSent
                           ? 'bg-blue-50 text-blue-700'
                           : 'bg-emerald-50 text-emerald-700'
                       }`}
                     >
                       {isSent ? (
-                        <ArrowUpRight className="h-5 w-5" aria-hidden="true" />
+                        <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
                       ) : (
-                        <ArrowDownLeft className="h-5 w-5" aria-hidden="true" />
+                        <ArrowDownLeft className="h-4 w-4" aria-hidden="true" />
                       )}
                     </div>
                     <div className="min-w-0">
                       <p className="truncate text-sm font-semibold text-slate-900">
-                        {rec.peerEmail || `Room ${rec.roomCode}`}
+                        {rec.peerEmail || rec.pairCode || 'Direct transfer'}
                       </p>
                       <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
                         {isSent ? 'Sent' : 'Received'}
@@ -127,13 +123,13 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                     </div>
                   </div>
 
-                  {rec.roomCode && (
+                  {rec.myEmail && rec.peerEmail && rec.peerEmail.includes('@') && (
                     <button
                       type="button"
                       onClick={() => onReconnect(rec)}
-                      className="inline-flex min-h-[40px] items-center justify-center self-start rounded-xl border border-slate-200 px-4 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 sm:self-auto whitespace-nowrap"
+                      className="inline-flex min-h-[38px] items-center justify-center self-start rounded-xl border border-slate-200 px-3.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 sm:self-auto whitespace-nowrap"
                     >
-                      Re-open pair
+                      Use pair
                     </button>
                   )}
                 </div>
@@ -146,8 +142,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       {records.length > 0 && (
         <div className="flex items-center justify-end">
           {confirmClear ? (
-            <div className="flex items-center gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs">
-              <span className="font-medium text-rose-900">Clear all history?</span>
+            <div className="flex items-center gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs">
+              <span className="font-medium text-rose-900">Clear history?</span>
               <button
                 type="button"
                 onClick={() => {
@@ -170,7 +166,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             <button
               type="button"
               onClick={() => setConfirmClear(true)}
-              className="inline-flex min-h-[40px] items-center gap-1.5 text-xs font-medium text-slate-500 transition-colors hover:text-rose-700"
+              className="inline-flex min-h-[38px] items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-rose-700"
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               Clear history

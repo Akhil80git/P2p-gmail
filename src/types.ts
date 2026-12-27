@@ -1,6 +1,5 @@
 export type TransferMode = 'p2p' | 'gmail';
-export type TransportPath = 'webrtc' | 'relay';
-export type AppTab = 'transfer' | 'photos' | 'history' | 'install';
+export type AppTab = 'transfer' | 'photos' | 'history';
 export type QualityMode = 'original' | 'balanced';
 
 export interface PeerInfo {
@@ -8,8 +7,7 @@ export interface PeerInfo {
   displayName: string;
   emailHint: string;
   deviceLabel: string;
-  joinedAt: number;
-  connectionState?: 'connecting' | 'connected' | 'relay' | 'failed';
+  connectionState: 'connecting' | 'connected';
 }
 
 export interface QueuedPhoto {
@@ -19,8 +17,6 @@ export interface QueuedPhoto {
   size: number;
   type: string;
   previewUrl: string;
-  width?: number;
-  height?: number;
   status: 'ready' | 'sending' | 'sent' | 'error';
   progress: number;
 }
@@ -34,7 +30,6 @@ export interface ReceivedPhoto {
   url: string;
   senderEmail: string;
   receivedAt: number;
-  transport: TransportPath;
   saved: boolean;
 }
 
@@ -47,16 +42,15 @@ export interface TransferProgressState {
   bytesTransferred: number;
   totalBytes: number;
   speedBps: number;
-  transport: TransportPath;
 }
 
 export interface HistoryRecord {
   id: string;
   direction: 'sent' | 'received';
-  mode: 'p2p-webrtc' | 'p2p-relay' | 'gmail-share' | 'zip-pack';
+  mode: 'p2p' | 'gmail-share' | 'zip-pack';
   myEmail: string;
   peerEmail: string;
-  roomCode: string;
+  pairCode: string;
   fileCount: number;
   totalBytes: number;
   timestamp: number;

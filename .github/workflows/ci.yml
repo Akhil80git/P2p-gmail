@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   verify:
-    name: Typecheck & Build Check
+    name: Build Static Frontend
     runs-on: ubuntu-latest
 
     steps:
@@ -31,5 +31,5 @@ jobs:
       - name: TypeScript check
         run: npm run lint
 
-      - name: Verify production build
+      - name: Build production frontend
         run: npm run build
