@@ -29,7 +29,7 @@ export default defineConfig(() => {
       },
     ],
     optimizeDeps: {
-      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react', 'peerjs'],
+      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react', 'gun'],
     },
     resolve: {
       dedupe: ['react', 'react-dom'],

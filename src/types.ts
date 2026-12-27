@@ -1,64 +1,16 @@
-export type TransferMode = 'p2p' | 'gmail';
-export type AppTab = 'transfer' | 'photos' | 'history';
-export type QualityMode = 'original' | 'balanced';
-
-export interface PeerInfo {
-  peerId: string;
-  displayName: string;
-  emailHint: string;
-  deviceLabel: string;
-  connectionState: 'connecting' | 'connected';
+export interface OnlineUser {
+  email: string;
+  key: string;
+  lastSeen: number;
+  online: boolean;
 }
 
-export interface QueuedPhoto {
+export interface PhotoMessage {
   id: string;
-  file: File;
+  from: string;
+  to: string;
   name: string;
+  dataUrl: string;
   size: number;
-  type: string;
-  previewUrl: string;
-  status: 'ready' | 'sending' | 'sent' | 'error';
-  progress: number;
-}
-
-export interface ReceivedPhoto {
-  id: string;
-  name: string;
-  size: number;
-  type: string;
-  blob: Blob;
-  url: string;
-  senderEmail: string;
-  receivedAt: number;
-  saved: boolean;
-}
-
-export interface TransferProgressState {
-  active: boolean;
-  direction: 'send' | 'receive';
-  fileName: string;
-  fileIndex: number;
-  totalFiles: number;
-  bytesTransferred: number;
-  totalBytes: number;
-  speedBps: number;
-}
-
-export interface HistoryRecord {
-  id: string;
-  direction: 'sent' | 'received';
-  mode: 'p2p' | 'gmail-share' | 'zip-pack';
-  myEmail: string;
-  peerEmail: string;
-  pairCode: string;
-  fileCount: number;
-  totalBytes: number;
-  timestamp: number;
-  sampleNames: string[];
-}
-
-export interface SavedPair {
-  myEmail: string;
-  peerEmail: string;
-  lastUsed: number;
+  createdAt: number;
 }

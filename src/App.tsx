@@ -3,650 +3,697 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { X } from 'lucide-react';
-import { BottomNav } from './components/BottomNav';
-import { HistoryView } from './components/HistoryView';
-import { PairPanel } from './components/PairPanel';
-import { PhotoComposer } from './components/PhotoComposer';
-import { PhotosTray } from './components/PhotosTray';
-import { QrModal } from './components/QrModal';
-import { TopNav } from './components/TopNav';
-import { useP2PTransfer } from './hooks/useP2PTransfer';
-import type {
-  AppTab,
-  HistoryRecord,
-  QualityMode,
-  QueuedPhoto,
-  ReceivedPhoto,
-  SavedPair,
-  TransferMode,
-} from './types';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  buildGmailComposeHref,
-  buildZipFromBlobs,
-  deriveDirectedPeerIds,
-  downloadBlob,
+  ArrowLeft,
+  Download,
+  ImagePlus,
+  LogOut,
+  Plus,
+  X,
+} from 'lucide-react';
+import {
+  appRoot,
+  chatKeyForPair,
+  compressImageToDataUrl,
+  downloadDataUrl,
+  emailToKey,
   formatBytes,
-  generateRandomCode,
+  formatTime,
+  initialFromEmail,
   isValidEmail,
   normalizeEmail,
-  receivedToFile,
-  shareFilesNative,
-} from './utils/format';
+} from './lib/gun';
+import type { OnlineUser, PhotoMessage } from './types';
 
-const STORAGE_KEYS = {
-  myEmail: 'photobeam_my_email',
-  peerEmail: 'photobeam_peer_email',
-  savedPairs: 'photobeam_saved_pairs',
-  history: 'photobeam_history',
-  autoSave: 'photobeam_auto_save',
-};
+const MY_EMAIL_STORAGE = 'photobeam_user_gmail';
+const ONLINE_WINDOW_MS = 25000;
+const HEARTBEAT_MS = 8000;
+const CHANNEL_NAME = 'photobeam-gun-sync';
 
-function readStorage<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-interface ToastState {
-  message: string;
-  tone: 'info' | 'success' | 'error';
-}
-
-interface ActiveSession {
-  myPeerId: string;
-  targetPeerId?: string;
-  pairCode: string;
+function isUserOnline(user: OnlineUser | undefined, now: number): boolean {
+  if (!user) return false;
+  return user.online && now - user.lastSeen < ONLINE_WINDOW_MS;
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>('transfer');
-  const [mode, setMode] = useState<TransferMode>('p2p');
-  const [quality, setQuality] = useState<QualityMode>('original');
-
   const [myEmail, setMyEmail] = useState<string>(() => {
     try {
-      return localStorage.getItem(STORAGE_KEYS.myEmail) || '';
+      const saved = localStorage.getItem(MY_EMAIL_STORAGE) || '';
+      return isValidEmail(saved) ? normalizeEmail(saved) : '';
     } catch {
       return '';
     }
   });
-  const [peerEmail, setPeerEmail] = useState<string>(() => {
-    try {
-      return localStorage.getItem(STORAGE_KEYS.peerEmail) || '';
-    } catch {
-      return '';
-    }
-  });
+  const [loginInput, setLoginInput] = useState('');
+  const [loginError, setLoginError] = useState('');
 
-  const [session, setSession] = useState<ActiveSession | null>(() => {
-    if (typeof window === 'undefined') return null;
-    const params = new URLSearchParams(window.location.search);
-    const connectTo = params.get('connect');
-    if (connectTo && /^pb-[a-z0-9-]+$/i.test(connectTo)) {
-      const code = generateRandomCode();
-      return {
-        myPeerId: `pb-g-${code.toLowerCase()}-${Date.now().toString(36).slice(-4)}`,
-        targetPeerId: connectTo,
-        pairCode: params.get('code') || code,
+  const [users, setUsers] = useState<Record<string, OnlineUser>>({});
+  const [now, setNow] = useState(() => Date.now());
+  const [selectedEmail, setSelectedEmail] = useState<string>('');
+  const [findEmailInput, setFindEmailInput] = useState('');
+  const [messages, setMessages] = useState<Record<string, PhotoMessage>>({});
+  const [unreadMap, setUnreadMap] = useState<Record<string, number>>({});
+  const [isSending, setIsSending] = useState(false);
+  const [previewPhoto, setPreviewPhoto] = useState<PhotoMessage | null>(null);
+  const [notice, setNotice] = useState<string>('');
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const bcRef = useRef<BroadcastChannel | null>(null);
+  const selectedEmailRef = useRef(selectedEmail);
+  selectedEmailRef.current = selectedEmail;
+
+  const showNotice = (text: string) => {
+    setNotice(text);
+    window.setTimeout(() => setNotice((curr) => (curr === text ? '' : curr)), 3200);
+  };
+
+  // Update clock every 5s so online/offline presence stays accurate
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(t);
+  }, []);
+
+  // Same-device instant tab sync + Gun.js global relay sync for presence
+  useEffect(() => {
+    if (!myEmail) return;
+
+    const myKey = emailToKey(myEmail);
+    const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(CHANNEL_NAME) : null;
+    bcRef.current = channel;
+
+    const announcePresence = (online: boolean) => {
+      const payload: OnlineUser = {
+        email: myEmail,
+        key: myKey,
+        lastSeen: Date.now(),
+        online,
+      };
+      appRoot.get('users').get(myKey).put(payload);
+      channel?.postMessage({ type: 'presence', user: payload });
+    };
+
+    const mergeUser = (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const d = raw as Record<string, unknown>;
+      const email = typeof d.email === 'string' ? normalizeEmail(d.email) : '';
+      if (!isValidEmail(email) || email === myEmail) return;
+      const key = emailToKey(email);
+      const lastSeen = typeof d.lastSeen === 'number' ? d.lastSeen : 0;
+      const online = d.online !== false;
+      setUsers((prev) => {
+        const existing = prev[key];
+        if (existing && existing.lastSeen > lastSeen) return prev;
+        return {
+          ...prev,
+          [key]: { email, key, lastSeen, online },
+        };
+      });
+    };
+
+    const handleIncomingPhoto = (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const d = raw as Record<string, unknown>;
+      const id = typeof d.id === 'string' ? d.id : '';
+      const from = typeof d.from === 'string' ? normalizeEmail(d.from) : '';
+      const to = typeof d.to === 'string' ? normalizeEmail(d.to) : '';
+      const dataUrl = typeof d.dataUrl === 'string' ? d.dataUrl : '';
+      if (!id || !from || !to || !dataUrl.startsWith('data:image/')) return;
+      if (from !== myEmail && to !== myEmail) return;
+
+      const msg: PhotoMessage = {
+        id,
+        from,
+        to,
+        name: typeof d.name === 'string' ? d.name : 'photo.jpg',
+        dataUrl,
+        size: typeof d.size === 'number' ? d.size : 0,
+        createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+      };
+
+      const peer = from === myEmail ? to : from;
+      setMessages((prev) => {
+        if (prev[id]) return prev;
+        if (to === myEmail && selectedEmailRef.current !== peer) {
+          setUnreadMap((u) => ({ ...u, [peer]: (u[peer] || 0) + 1 }));
+        }
+        return { ...prev, [id]: msg };
+      });
+    };
+
+    if (channel) {
+      channel.onmessage = (event) => {
+        const payload = event.data as { type?: string; user?: OnlineUser; msg?: PhotoMessage };
+        if (payload?.type === 'presence' && payload.user) {
+          mergeUser(payload.user);
+        } else if (payload?.type === 'photo' && payload.msg) {
+          handleIncomingPhoto(payload.msg);
+        }
       };
     }
-    return null;
-  });
 
-  const [savedPairs, setSavedPairs] = useState<SavedPair[]>(() =>
-    readStorage<SavedPair[]>(STORAGE_KEYS.savedPairs, [])
-  );
-  const [history, setHistory] = useState<HistoryRecord[]>(() =>
-    readStorage<HistoryRecord[]>(STORAGE_KEYS.history, [])
-  );
-  const [autoSave, setAutoSave] = useState<boolean>(() =>
-    readStorage<boolean>(STORAGE_KEYS.autoSave, false)
-  );
+    announcePresence(true);
+    const heartbeat = window.setInterval(() => announcePresence(true), HEARTBEAT_MS);
 
-  const [queuedPhotos, setQueuedPhotos] = useState<QueuedPhoto[]>([]);
-  const [receivedPhotos, setReceivedPhotos] = useState<ReceivedPhoto[]>([]);
+    const usersRef = appRoot.get('users');
+    usersRef.map().on((data: unknown) => {
+      mergeUser(data);
+    });
 
-  const [qrOpen, setQrOpen] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
-  const [isBuildingZip, setIsBuildingZip] = useState(false);
-  const [toast, setToast] = useState<ToastState | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
-  const autoSaveRef = useRef(autoSave);
-  autoSaveRef.current = autoSave;
+    const onBeforeUnload = () => announcePresence(false);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onBeforeUnload);
 
-  const showNotice = useCallback((message: string, tone: ToastState['tone'] = 'info') => {
-    setToast({ message, tone });
-    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3800);
-  }, []);
-
-  useEffect(() => {
     return () => {
-      if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+      announcePresence(false);
+      clearInterval(heartbeat);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onBeforeUnload);
+      usersRef.off();
+      channel?.close();
+      bcRef.current = null;
     };
-  }, []);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.myEmail, myEmail);
-    } catch {
-      // ignore
-    }
   }, [myEmail]);
 
+  // Listen to selected pair's Gun.js image node
   useEffect(() => {
+    if (!myEmail || !selectedEmail) return;
+    setUnreadMap((prev) => {
+      if (!prev[selectedEmail]) return prev;
+      const next = { ...prev };
+      delete next[selectedEmail];
+      return next;
+    });
+
+    const key = chatKeyForPair(myEmail, selectedEmail);
+    const chatRef = appRoot.get('chats').get(key);
+
+    chatRef.map().on((data: unknown) => {
+      if (!data || typeof data !== 'object') return;
+      const d = data as Record<string, unknown>;
+      const id = typeof d.id === 'string' ? d.id : '';
+      const from = typeof d.from === 'string' ? normalizeEmail(d.from) : '';
+      const to = typeof d.to === 'string' ? normalizeEmail(d.to) : '';
+      const dataUrl = typeof d.dataUrl === 'string' ? d.dataUrl : '';
+      if (!id || !from || !to || !dataUrl.startsWith('data:image/')) return;
+      if (from !== myEmail && to !== myEmail) return;
+
+      const msg: PhotoMessage = {
+        id,
+        from,
+        to,
+        name: typeof d.name === 'string' ? d.name : 'photo.jpg',
+        dataUrl,
+        size: typeof d.size === 'number' ? d.size : 0,
+        createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
+      };
+      setMessages((prev) => (prev[id] ? prev : { ...prev, [id]: msg }));
+    });
+
+    return () => {
+      chatRef.off();
+    };
+  }, [myEmail, selectedEmail]);
+
+  const sortedUsers = useMemo(() => {
+    const list = Object.values(users);
+    return list.sort((a, b) => {
+      const aOnline = isUserOnline(a, now) ? 1 : 0;
+      const bOnline = isUserOnline(b, now) ? 1 : 0;
+      if (aOnline !== bOnline) return bOnline - aOnline;
+      return b.lastSeen - a.lastSeen;
+    });
+  }, [users, now]);
+
+  const activeMessages = useMemo(() => {
+    if (!myEmail || !selectedEmail) return [];
+    return Object.values(messages)
+      .filter(
+        (m) =>
+          (m.from === myEmail && m.to === selectedEmail) ||
+          (m.from === selectedEmail && m.to === myEmail)
+      )
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }, [messages, myEmail, selectedEmail]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeMessages.length, selectedEmail]);
+
+  const handleLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = normalizeEmail(loginInput);
+    if (!isValidEmail(clean)) {
+      setLoginError('Please enter a valid Gmail address.');
+      return;
+    }
+    setLoginError('');
     try {
-      localStorage.setItem(STORAGE_KEYS.peerEmail, peerEmail);
+      localStorage.setItem(MY_EMAIL_STORAGE, clean);
     } catch {
       // ignore
     }
-  }, [peerEmail]);
+    setMyEmail(clean);
+  };
 
-  useEffect(() => {
+  const handleLogout = () => {
+    if (myEmail) {
+      const myKey = emailToKey(myEmail);
+      const offlinePayload: OnlineUser = {
+        email: myEmail,
+        key: myKey,
+        lastSeen: Date.now(),
+        online: false,
+      };
+      appRoot.get('users').get(myKey).put(offlinePayload);
+      bcRef.current?.postMessage({ type: 'presence', user: offlinePayload });
+    }
     try {
-      localStorage.setItem(STORAGE_KEYS.savedPairs, JSON.stringify(savedPairs.slice(0, 10)));
+      localStorage.removeItem(MY_EMAIL_STORAGE);
     } catch {
       // ignore
     }
-  }, [savedPairs]);
+    setMyEmail('');
+    setSelectedEmail('');
+    setUsers({});
+    setMessages({});
+    setUnreadMap({});
+  };
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.history, JSON.stringify(history.slice(0, 60)));
-    } catch {
-      // ignore
+  const handleOpenByEmail = (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = normalizeEmail(findEmailInput);
+    if (!isValidEmail(target)) {
+      showNotice('Enter a valid Gmail address.');
+      return;
     }
-  }, [history]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.autoSave, JSON.stringify(autoSave));
-    } catch {
-      // ignore
+    if (target === myEmail) {
+      showNotice('Enter the other person’s Gmail.');
+      return;
     }
-  }, [autoSave]);
-
-  const appendHistory = useCallback((record: Omit<HistoryRecord, 'id' | 'timestamp'>) => {
-    setHistory((prev) =>
-      [{ ...record, id: crypto.randomUUID(), timestamp: Date.now() }, ...prev].slice(0, 60)
+    const key = emailToKey(target);
+    setUsers((prev) =>
+      prev[key]
+        ? prev
+        : {
+            ...prev,
+            [key]: { email: target, key, lastSeen: 0, online: false },
+          }
     );
-  }, []);
+    setSelectedEmail(target);
+    setFindEmailInput('');
+  };
 
-  const rememberPair = useCallback((from: string, to: string) => {
-    const a = normalizeEmail(from);
-    const b = normalizeEmail(to);
-    if (!isValidEmail(a) || !isValidEmail(b)) return;
-    setSavedPairs((prev) => {
-      const next = prev.filter((p) => !(p.myEmail === a && p.peerEmail === b));
-      return [{ myEmail: a, peerEmail: b, lastUsed: Date.now() }, ...next].slice(0, 10);
-    });
-  }, []);
+  const handleSendFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith('image/'));
+    e.target.value = '';
+    if (!files.length || !selectedEmail || !myEmail) return;
 
-  const handlePhotoReceived = useCallback((photo: ReceivedPhoto) => {
-    setReceivedPhotos((prev) => {
-      if (prev.some((p) => p.id === photo.id)) return prev;
-      return [{ ...photo, saved: autoSaveRef.current }, ...prev];
-    });
-    if (autoSaveRef.current) {
-      downloadBlob(photo.blob, photo.name);
-    }
-  }, []);
-
-  const handleBatchSent = useCallback(
-    (info: { fileCount: number; totalBytes: number; sampleNames: string[]; peerEmail: string }) => {
-      appendHistory({
-        direction: 'sent',
-        mode: 'p2p',
-        myEmail: normalizeEmail(myEmail),
-        peerEmail: normalizeEmail(peerEmail) || info.peerEmail,
-        pairCode: session?.pairCode || '',
-        fileCount: info.fileCount,
-        totalBytes: info.totalBytes,
-        sampleNames: info.sampleNames,
-      });
-    },
-    [appendHistory, myEmail, peerEmail, session?.pairCode]
-  );
-
-  const handleBatchReceived = useCallback(
-    (info: { fileCount: number; totalBytes: number; sampleNames: string[]; senderEmail: string }) => {
-      appendHistory({
-        direction: 'received',
-        mode: 'p2p',
-        myEmail: normalizeEmail(myEmail),
-        peerEmail: info.senderEmail || normalizeEmail(peerEmail),
-        pairCode: session?.pairCode || '',
-        fileCount: info.fileCount,
-        totalBytes: info.totalBytes,
-        sampleNames: info.sampleNames,
-      });
-      showNotice(
-        `${info.fileCount} photo${info.fileCount === 1 ? '' : 's'} received! Tap Save All to Photos.`,
-        'success'
-      );
-      setActiveTab('photos');
-    },
-    [appendHistory, myEmail, peerEmail, session?.pairCode, showNotice]
-  );
-
-  const {
-    brokerState,
-    activePeerId,
-    peers,
-    connectedCount,
-    isSending,
-    progress,
-    sendPhotos,
-  } = useP2PTransfer({
-    session,
-    myEmail,
-    onPhotoReceived: handlePhotoReceived,
-    onBatchSent: handleBatchSent,
-    onBatchReceived: handleBatchReceived,
-    onNotice: showNotice,
-  });
-
-  const shareUrl = useMemo(() => {
-    if (!activePeerId || typeof window === 'undefined') return '';
-    const codeParam = session?.pairCode ? `&code=${encodeURIComponent(session.pairCode)}` : '';
-    return `${window.location.origin}/?connect=${encodeURIComponent(activePeerId)}${codeParam}`;
-  }, [activePeerId, session?.pairCode]);
-
-  const connectWithEmails = useCallback(
-    async (from: string, to: string) => {
-      if (!isValidEmail(from) || !isValidEmail(to)) {
-        showNotice('Enter valid Gmail addresses for both phones.', 'error');
-        return;
-      }
-      const derived = await deriveDirectedPeerIds(from, to);
-      setSession(derived);
-      rememberPair(from, to);
-      showNotice(`Ready! Pair code ${derived.pairCode}.`, 'success');
-    },
-    [rememberPair, showNotice]
-  );
-
-  const handleDisconnect = useCallback(() => {
-    setSession(null);
-    if (typeof window !== 'undefined' && window.location.search.includes('connect=')) {
-      window.history.replaceState({}, '', window.location.pathname);
-    }
-  }, []);
-
-  const handleCopyLink = useCallback(async () => {
-    if (!shareUrl) return;
+    setIsSending(true);
     try {
-      await navigator.clipboard.writeText(shareUrl);
-      setCopiedLink(true);
-      showNotice('Direct pair link copied.', 'success');
-      window.setTimeout(() => setCopiedLink(false), 2000);
-    } catch {
-      showNotice('Could not copy link. Share the QR code instead.', 'error');
-    }
-  }, [shareUrl, showNotice]);
-
-  const handleAddFiles = useCallback(
-    (files: File[]) => {
-      const imgs = files.filter((f) => f.type.startsWith('image/'));
-      if (imgs.length === 0) {
-        showNotice('Select image files only.', 'error');
-        return;
-      }
-      setQueuedPhotos((prev) => [
-        ...prev,
-        ...imgs.map((file) => ({
+      const pairKey = chatKeyForPair(myEmail, selectedEmail);
+      for (const file of files) {
+        const { dataUrl, size } = await compressImageToDataUrl(file);
+        const msg: PhotoMessage = {
           id: crypto.randomUUID(),
-          file,
+          from: myEmail,
+          to: selectedEmail,
           name: file.name,
-          size: file.size,
-          type: file.type,
-          previewUrl: URL.createObjectURL(file),
-          status: 'ready' as const,
-          progress: 0,
-        })),
-      ]);
-    },
-    [showNotice]
-  );
+          dataUrl,
+          size,
+          createdAt: Date.now(),
+        };
 
-  const handleRemovePhoto = useCallback((id: string) => {
-    setQueuedPhotos((prev) => {
-      const target = prev.find((p) => p.id === id);
-      if (target) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((p) => p.id !== id);
-    });
-  }, []);
-
-  const handleClearQueued = useCallback(() => {
-    setQueuedPhotos((prev) => {
-      for (const p of prev) URL.revokeObjectURL(p.previewUrl);
-      return [];
-    });
-  }, []);
-
-  const handleUpdateQueuedStatus = useCallback(
-    (id: string, status: QueuedPhoto['status'], pct: number) => {
-      setQueuedPhotos((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, status, progress: pct } : item))
-      );
-    },
-    []
-  );
-
-  const handleSendP2P = useCallback(async () => {
-    if (queuedPhotos.length === 0) return;
-    await sendPhotos(queuedPhotos, quality, peerEmail, handleUpdateQueuedStatus);
-  }, [queuedPhotos, sendPhotos, quality, peerEmail, handleUpdateQueuedStatus]);
-
-  const handleShareNative = useCallback(async () => {
-    if (queuedPhotos.length === 0) return;
-    const files = queuedPhotos.map((p) => p.file);
-    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-    const result = await shareFilesNative(
-      files,
-      `PhotoBeam — ${files.length} photo${files.length === 1 ? '' : 's'}`,
-      peerEmail
-        ? `Sharing ${files.length} photo${files.length === 1 ? '' : 's'} to ${normalizeEmail(peerEmail)}`
-        : `Sharing ${files.length} photo${files.length === 1 ? '' : 's'}`
-    );
-
-    if (result === 'shared') {
-      rememberPair(myEmail, peerEmail);
-      appendHistory({
-        direction: 'sent',
-        mode: 'gmail-share',
-        myEmail: normalizeEmail(myEmail),
-        peerEmail: normalizeEmail(peerEmail) || 'Share Sheet',
-        pairCode: session?.pairCode || '',
-        fileCount: files.length,
-        totalBytes,
-        sampleNames: files.slice(0, 4).map((f) => f.name),
-      });
-      showNotice('Photos sent to share sheet.', 'success');
-    } else if (result === 'unsupported') {
-      showNotice('Use Download ZIP + Open Gmail on desktop browsers.', 'info');
-    }
-  }, [queuedPhotos, peerEmail, myEmail, session?.pairCode, rememberPair, appendHistory, showNotice]);
-
-  const handleDownloadComposerZip = useCallback(async () => {
-    if (queuedPhotos.length === 0) return;
-    setIsBuildingZip(true);
-    try {
-      const zip = await buildZipFromBlobs(
-        queuedPhotos.map((p) => ({ name: p.name, blob: p.file }))
-      );
-      downloadBlob(zip, `PhotoBeam_${queuedPhotos.length}_photos.zip`);
-      const totalBytes = queuedPhotos.reduce((sum, p) => sum + p.size, 0);
-      rememberPair(myEmail, peerEmail);
-      appendHistory({
-        direction: 'sent',
-        mode: 'zip-pack',
-        myEmail: normalizeEmail(myEmail),
-        peerEmail: normalizeEmail(peerEmail) || 'ZIP download',
-        pairCode: session?.pairCode || '',
-        fileCount: queuedPhotos.length,
-        totalBytes,
-        sampleNames: queuedPhotos.slice(0, 4).map((p) => p.name),
-      });
-      showNotice('ZIP downloaded — attach in Gmail.', 'success');
-    } catch {
-      showNotice('Could not build ZIP file.', 'error');
-    } finally {
-      setIsBuildingZip(false);
-    }
-  }, [queuedPhotos, myEmail, peerEmail, session?.pairCode, rememberPair, appendHistory, showNotice]);
-
-  const handleOpenGmailCompose = useCallback(() => {
-    if (!isValidEmail(peerEmail)) {
-      showNotice('Enter receiver Gmail first.', 'error');
-      return;
-    }
-    const totalBytes = queuedPhotos.reduce((sum, p) => sum + p.size, 0);
-    const link = shareUrl || window.location.origin;
-    const href = buildGmailComposeHref(
-      peerEmail,
-      myEmail,
-      queuedPhotos.length,
-      formatBytes(totalBytes),
-      link
-    );
-    const a = document.createElement('a');
-    a.href = href;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  }, [peerEmail, myEmail, queuedPhotos, shareUrl, showNotice]);
-
-  const handleSaveOne = useCallback(
-    (photo: ReceivedPhoto) => {
-      downloadBlob(photo.blob, photo.name);
-      setReceivedPhotos((prev) =>
-        prev.map((p) => (p.id === photo.id ? { ...p, saved: true } : p))
-      );
-    },
-    []
-  );
-
-  const handleSaveAllToPhotos = useCallback(async () => {
-    if (receivedPhotos.length === 0) return;
-    const result = await shareFilesNative(
-      receivedPhotos.map(receivedToFile),
-      `Save ${receivedPhotos.length} photos`,
-      'Received via PhotoBeam'
-    );
-    if (result === 'shared') {
-      setReceivedPhotos((prev) => prev.map((p) => ({ ...p, saved: true })));
-      showNotice('All photos shared to your gallery.', 'success');
-      return;
-    }
-    if (result === 'cancelled') return;
-
-    receivedPhotos.forEach((photo, idx) => {
-      window.setTimeout(() => downloadBlob(photo.blob, photo.name), idx * 240);
-    });
-    setReceivedPhotos((prev) => prev.map((p) => ({ ...p, saved: true })));
-    showNotice(`Downloading ${receivedPhotos.length} photos.`, 'success');
-  }, [receivedPhotos, showNotice]);
-
-  const handleDownloadReceivedZip = useCallback(async () => {
-    if (receivedPhotos.length === 0) return;
-    setIsBuildingZip(true);
-    try {
-      const zip = await buildZipFromBlobs(
-        receivedPhotos.map((p) => ({ name: p.name, blob: p.blob }))
-      );
-      downloadBlob(zip, `PhotoBeam_Received_${receivedPhotos.length}.zip`);
-      setReceivedPhotos((prev) => prev.map((p) => ({ ...p, saved: true })));
-      showNotice('ZIP downloaded.', 'success');
-    } catch {
-      showNotice('Could not create ZIP.', 'error');
-    } finally {
-      setIsBuildingZip(false);
-    }
-  }, [receivedPhotos, showNotice]);
-
-  const handleClearReceived = useCallback(() => {
-    setReceivedPhotos((prev) => {
-      for (const p of prev) URL.revokeObjectURL(p.url);
-      return [];
-    });
-  }, []);
-
-  const handleApplySavedPair = useCallback(
-    (pair: SavedPair) => {
-      setMyEmail(pair.myEmail);
-      setPeerEmail(pair.peerEmail);
-      if (mode === 'p2p') {
-        void connectWithEmails(pair.myEmail, pair.peerEmail);
+        setMessages((prev) => ({ ...prev, [msg.id]: msg }));
+        appRoot.get('chats').get(pairKey).get(msg.id).put(msg);
+        bcRef.current?.postMessage({ type: 'photo', msg });
       }
-    },
-    [mode, connectWithEmails]
-  );
+      showNotice(`Sent ${files.length} photo${files.length === 1 ? '' : 's'}.`);
+    } catch {
+      showNotice('Could not send image. Try another photo.');
+    } finally {
+      setIsSending(false);
+    }
+  };
 
-  const handleReconnectHistory = useCallback(
-    (rec: HistoryRecord) => {
-      if (rec.myEmail) setMyEmail(rec.myEmail);
-      if (rec.peerEmail && rec.peerEmail.includes('@')) setPeerEmail(rec.peerEmail);
-      setMode(rec.mode === 'p2p' ? 'p2p' : 'gmail');
-      setActiveTab('transfer');
-      if (rec.mode === 'p2p' && isValidEmail(rec.myEmail) && isValidEmail(rec.peerEmail)) {
-        void connectWithEmails(rec.myEmail, rec.peerEmail);
-      }
-    },
-    [connectWithEmails]
-  );
+  const handleSaveAll = () => {
+    activeMessages.forEach((m, i) => {
+      window.setTimeout(() => downloadDataUrl(m.dataUrl, m.name), i * 220);
+    });
+  };
 
-  return (
-    <div className="min-h-screen bg-[#F5F7FA] text-slate-900">
-      <TopNav
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        receivedCount={receivedPhotos.length}
-        onNewTransfer={() => {
-          handleDisconnect();
-          handleClearQueued();
-          setActiveTab('transfer');
-        }}
-      />
+  const selectedUserObj = selectedEmail ? users[emailToKey(selectedEmail)] : undefined;
+  const selectedOnline = isUserOnline(selectedUserObj, now);
 
-      <main className="mx-auto max-w-5xl px-4 pb-24 pt-6 sm:px-6 sm:pb-12 sm:pt-8">
-        {activeTab === 'transfer' && (
-          <div className="space-y-6">
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-              <div>
-                <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">
-                  Fast P2P photo transfer
-                </h1>
-                <p className="mt-1 text-sm text-slate-600">
-                  Enter both Gmail addresses to send images directly device-to-device or share straight to Gmail &amp; Photos.
-                </p>
-              </div>
-              {receivedPhotos.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('photos')}
-                  className="self-start text-sm font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap sm:self-auto"
-                >
-                  Open {receivedPhotos.length} received photo{receivedPhotos.length === 1 ? '' : 's'}
-                </button>
+  if (!myEmail) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#F5F7FA] p-4">
+        <div className="w-full max-w-sm rounded-2xl border border-slate-200/80 bg-white p-6 sm:p-8">
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+            PhotoBeam
+          </h1>
+          <p className="mt-1.5 text-sm text-slate-600">
+            Enter your Gmail to go online and send photos directly via Gun.js.
+          </p>
+
+          <form onSubmit={handleLogin} className="mt-6 space-y-4">
+            <div>
+              <label htmlFor="gmail-input" className="block text-xs font-medium text-slate-700">
+                Your Gmail
+              </label>
+              <input
+                id="gmail-input"
+                type="email"
+                inputMode="email"
+                autoComplete="email"
+                autoFocus
+                placeholder="you@gmail.com"
+                value={loginInput}
+                onChange={(e) => {
+                  setLoginInput(e.target.value);
+                  if (loginError) setLoginError('');
+                }}
+                className="mt-1.5 h-12 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+              />
+              {loginError && (
+                <p className="mt-1.5 text-xs font-medium text-rose-700">{loginError}</p>
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
-              <div className="lg:col-span-5">
-                <PairPanel
-                  mode={mode}
-                  onModeChange={setMode}
-                  myEmail={myEmail}
-                  peerEmail={peerEmail}
-                  onMyEmailChange={setMyEmail}
-                  onPeerEmailChange={setPeerEmail}
-                  pairCode={session?.pairCode || ''}
-                  isActiveSession={!!session}
-                  brokerState={brokerState}
-                  peers={peers}
-                  connectedCount={connectedCount}
-                  onConnect={() => void connectWithEmails(myEmail, peerEmail)}
-                  onDisconnect={handleDisconnect}
-                  onOpenQr={() => setQrOpen(true)}
-                  onCopyLink={handleCopyLink}
-                  copiedLink={copiedLink}
-                  savedPairs={savedPairs}
-                  onApplySavedPair={handleApplySavedPair}
-                />
-              </div>
-
-              <div className="lg:col-span-7">
-                <PhotoComposer
-                  mode={mode}
-                  photos={queuedPhotos}
-                  quality={quality}
-                  onQualityChange={setQuality}
-                  onAddFiles={handleAddFiles}
-                  onRemovePhoto={handleRemovePhoto}
-                  onClearAll={handleClearQueued}
-                  connectedCount={connectedCount}
-                  peerEmail={peerEmail}
-                  isSending={isSending}
-                  progress={progress}
-                  onSendP2P={() => void handleSendP2P()}
-                  onShareNative={() => void handleShareNative()}
-                  onDownloadZip={() => void handleDownloadComposerZip()}
-                  onOpenGmailCompose={handleOpenGmailCompose}
-                  isBuildingZip={isBuildingZip}
-                />
-              </div>
-            </div>
-          </div>
-        )}
-
-        {activeTab === 'photos' && (
-          <PhotosTray
-            photos={receivedPhotos}
-            autoSave={autoSave}
-            onToggleAutoSave={setAutoSave}
-            onSaveOne={handleSaveOne}
-            onSaveAllToPhotos={() => void handleSaveAllToPhotos()}
-            onDownloadZip={() => void handleDownloadReceivedZip()}
-            onClearAll={handleClearReceived}
-            onGoToTransfer={() => setActiveTab('transfer')}
-            isBuildingZip={isBuildingZip}
-          />
-        )}
-
-        {activeTab === 'history' && (
-          <HistoryView
-            records={history}
-            onReconnect={handleReconnectHistory}
-            onClearHistory={() => {
-              setHistory([]);
-              showNotice('History cleared.', 'info');
-            }}
-          />
-        )}
+            <button
+              type="submit"
+              className="flex min-h-[48px] w-full items-center justify-center rounded-xl bg-blue-700 px-4 text-sm font-semibold text-white transition-colors hover:bg-blue-800"
+            >
+              Go Online
+            </button>
+          </form>
+        </div>
       </main>
+    );
+  }
 
-      <BottomNav
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        receivedCount={receivedPhotos.length}
-      />
+  return (
+    <div className="flex h-dvh flex-col bg-[#F5F7FA] text-slate-900">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-200/80 bg-white px-4 sm:px-6">
+        <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+          PhotoBeam
+        </span>
 
-      <QrModal
-        open={qrOpen}
-        roomCode={session?.pairCode || ''}
-        shareUrl={shareUrl}
-        onClose={() => setQrOpen(false)}
-        onCopyLink={handleCopyLink}
-        copied={copiedLink}
-      />
+        <div className="flex min-w-0 items-center gap-2 text-xs text-slate-700">
+          <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-emerald-600" />
+          <span className="truncate font-medium">{myEmail}</span>
+        </div>
 
-      {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`fixed bottom-20 left-4 right-4 z-50 mx-auto flex max-w-md items-center justify-between gap-3 rounded-xl px-4 py-3 text-sm font-medium text-white shadow-lg sm:bottom-6 ${
-            toast.tone === 'error'
-              ? 'bg-rose-700'
-              : toast.tone === 'success'
-                ? 'bg-emerald-700'
-                : 'bg-slate-900'
+        <button
+          type="button"
+          onClick={handleLogout}
+          aria-label="Switch Gmail"
+          className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+        >
+          <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+          <span className="hidden sm:inline">Switch</span>
+        </button>
+      </header>
+
+      <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 overflow-hidden sm:p-4 sm:gap-4">
+        {/* Left: Online Gmail list */}
+        <aside
+          className={`flex min-h-0 w-full flex-col bg-white sm:w-80 sm:shrink-0 sm:rounded-2xl sm:border sm:border-slate-200/80 ${
+            selectedEmail ? 'hidden sm:flex' : 'flex'
           }`}
         >
-          <span>{toast.message}</span>
-          <button
-            type="button"
-            onClick={() => setToast(null)}
-            aria-label="Dismiss notification"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-white/15"
+          <form onSubmit={handleOpenByEmail} className="flex gap-2 border-b border-slate-100 p-3">
+            <input
+              type="email"
+              inputMode="email"
+              placeholder="Open friend@gmail.com"
+              value={findEmailInput}
+              onChange={(e) => setFindEmailInput(e.target.value)}
+              className="h-10 min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+            />
+            <button
+              type="submit"
+              aria-label="Open Gmail chat"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white hover:bg-slate-800"
+            >
+              <Plus className="h-4 w-4" />
+            </button>
+          </form>
+
+          <div className="flex-1 overflow-y-auto">
+            {sortedUsers.length === 0 ? (
+              <div className="px-5 py-12 text-center">
+                <p className="text-sm font-medium text-slate-800">Waiting for users…</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Open this site on the second phone and enter its Gmail, or type it above.
+                </p>
+              </div>
+            ) : (
+              <ul className="divide-y divide-slate-100">
+                {sortedUsers.map((user) => {
+                  const online = isUserOnline(user, now);
+                  const unread = unreadMap[user.email] || 0;
+                  const active = selectedEmail === user.email;
+                  return (
+                    <li key={user.key}>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedEmail(user.email)}
+                        className={`flex min-h-[60px] w-full items-center gap-3 px-4 py-3 text-left transition-colors ${
+                          active ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-slate-900 font-display text-sm font-semibold text-white">
+                          {initialFromEmail(user.email)}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-medium text-slate-900">
+                            {user.email}
+                          </p>
+                          <p className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
+                            <span
+                              aria-hidden="true"
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                online ? 'bg-emerald-600' : 'bg-slate-300'
+                              }`}
+                            />
+                            <span>{online ? 'Online' : 'Offline'}</span>
+                          </p>
+                        </div>
+                        {unread > 0 && (
+                          <span className="font-mono text-xs font-semibold text-blue-700 tabular-nums">
+                            +{unread}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </aside>
+
+        {/* Right: Direct photo thread */}
+        <section
+          className={`flex min-h-0 min-w-0 flex-1 flex-col bg-white sm:rounded-2xl sm:border sm:border-slate-200/80 ${
+            selectedEmail ? 'flex' : 'hidden sm:flex'
+          }`}
+        >
+          {!selectedEmail ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+              <p className="font-display text-lg font-semibold text-slate-900">
+                Select a Gmail to share photos
+              </p>
+              <p className="mt-1 max-w-xs text-sm text-slate-500">
+                Pick someone who is online on the left, or type their Gmail address to start sending images.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-100 px-3 sm:px-4">
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedEmail('')}
+                    aria-label="Back to users"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100 sm:hidden"
+                  >
+                    <ArrowLeft className="h-5 w-5" />
+                  </button>
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-slate-900">
+                      {selectedEmail}
+                    </p>
+                    <p className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                      <span
+                        aria-hidden="true"
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          selectedOnline ? 'bg-emerald-600' : 'bg-slate-300'
+                        }`}
+                      />
+                      <span>{selectedOnline ? 'Online' : 'Offline — photos sync when online'}</span>
+                    </p>
+                  </div>
+                </div>
+
+                {activeMessages.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSaveAll}
+                    className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    Save All
+                  </button>
+                )}
+              </div>
+
+              <div className="flex-1 overflow-y-auto bg-slate-50/60 p-4">
+                {activeMessages.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center text-center">
+                    <p className="text-sm font-medium text-slate-700">No photos yet</p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Tap Send Photos below to share images with {selectedEmail}.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {activeMessages.map((msg) => {
+                      const mine = msg.from === myEmail;
+                      return (
+                        <div
+                          key={msg.id}
+                          className={`flex ${mine ? 'justify-end' : 'justify-start'}`}
+                        >
+                          <div
+                            className={`max-w-[78%] overflow-hidden rounded-2xl border sm:max-w-[300px] ${
+                              mine
+                                ? 'border-blue-600/20 bg-blue-700 text-white'
+                                : 'border-slate-200/90 bg-white text-slate-900'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setPreviewPhoto(msg)}
+                              className="block w-full overflow-hidden focus-visible:outline-none"
+                            >
+                              <img
+                                src={msg.dataUrl}
+                                alt={msg.name}
+                                className="max-h-72 w-full object-cover"
+                              />
+                            </button>
+                            <div className="flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                              <span
+                                className={`truncate tabular-nums ${
+                                  mine ? 'text-blue-100' : 'text-slate-500'
+                                }`}
+                              >
+                                {formatTime(msg.createdAt)} · {formatBytes(msg.size)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => downloadDataUrl(msg.dataUrl, msg.name)}
+                                aria-label={`Download ${msg.name}`}
+                                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
+                                  mine
+                                    ? 'text-white hover:bg-white/15'
+                                    : 'text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <div ref={bottomRef} />
+                  </div>
+                )}
+              </div>
+
+              <div className="shrink-0 border-t border-slate-100 bg-white p-3">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={(e) => void handleSendFiles(e)}
+                  className="sr-only"
+                />
+                <button
+                  type="button"
+                  disabled={isSending}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-4 text-sm font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60"
+                >
+                  <ImagePlus className="h-4 w-4" aria-hidden="true" />
+                  {isSending ? 'Sending photos…' : 'Send Photos'}
+                </button>
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+
+      {previewPhoto && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewPhoto(null)}
+          className="fixed inset-0 z-50 flex flex-col bg-slate-950/92 p-4"
+        >
+          <div className="flex items-center justify-between gap-3 text-white">
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold">{previewPhoto.name}</p>
+              <p className="text-xs text-slate-300 tabular-nums">
+                {previewPhoto.from} · {formatBytes(previewPhoto.size)}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  downloadDataUrl(previewPhoto.dataUrl, previewPhoto.name);
+                }}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-xs font-semibold text-white hover:bg-blue-700"
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewPhoto(null)}
+                aria-label="Close preview"
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+          </div>
+          <div
+            className="flex flex-1 items-center justify-center py-4"
+            onClick={(e) => e.stopPropagation()}
           >
-            <X className="h-4 w-4" />
-          </button>
+            <img
+              src={previewPhoto.dataUrl}
+              alt={previewPhoto.name}
+              className="max-h-full max-w-full rounded-xl object-contain"
+            />
+          </div>
+        </div>
+      )}
+
+      {notice && (
+        <div
+          role="status"
+          className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-medium text-white shadow-lg sm:bottom-6 whitespace-nowrap"
+        >
+          {notice}
         </div>
       )}
     </div>
