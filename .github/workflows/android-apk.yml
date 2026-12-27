@@ -13,7 +13,7 @@ permissions:
 jobs:
   build-apk:
     name: Build Universal PhotoBeam.apk
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
@@ -30,8 +30,20 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK
+        run: |
+          SDK_PATH="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -d "$SDK_PATH" ]; then
+            echo "Android SDK directory not found at $SDK_PATH"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_PATH" >> "$GITHUB_ENV"
+          if [ -x "$SDK_PATH/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_PATH/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            "$SDK_PATH/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-35" "build-tools;35.0.0" || true
+          fi
+          echo "Using Android SDK at: $SDK_PATH"
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund --legacy-peer-deps
@@ -40,13 +52,13 @@ jobs:
         run: npm run build
 
       - name: Install Capacitor Android tooling
-        run: npm install --no-save --no-audit --no-fund --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+        run: npm install --no-audit --no-fund --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
 
       - name: Generate Capacitor config
         env:
           APP_SERVER_URL: ${{ vars.APP_SERVER_URL }}
         run: |
-          node -e '
+          node --input-type=commonjs -e '
             const fs = require("fs");
             const config = {
               appId: "app.photobeam.p2p",
@@ -64,25 +76,28 @@ jobs:
               };
             }
             fs.writeFileSync("capacitor.config.json", JSON.stringify(config, null, 2));
+            console.log("Wrote capacitor.config.json");
           '
 
       - name: Add and sync Android project with all bundled files
         run: |
           npx cap add android
           npx cap sync android
+          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
 
       - name: Ensure single universal APK (no split APKs)
         run: |
-          node -e '
+          node --input-type=commonjs -e '
             const fs = require("fs");
             const p = "android/app/build.gradle";
             let text = fs.readFileSync(p, "utf8");
             if (!text.includes("splits {")) {
               text = text.replace(
                 /android\s*\{/,
-                `android {\n    splits {\n        abi { enable false }\n        density { enable false }\n    }`
+                "android {\n    splits {\n        abi { enable false }\n        density { enable false }\n    }"
               );
               fs.writeFileSync(p, text);
+              console.log("Disabled split APKs in build.gradle");
             }
           '
 
