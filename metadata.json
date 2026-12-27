@@ -1,0 +1,6 @@
+{
+  "name": "PhotoBeam",
+  "description": "Installable P2P photo transfer app. Pair two Gmail addresses or a room code to beam full-quality images directly to the other device, save all to Photos, or bundle for Gmail sharing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
