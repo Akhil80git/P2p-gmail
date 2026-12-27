@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Single Installable APK
 
 on:
   push:
@@ -8,11 +8,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
-    name: Assemble PhotoBeam APK
+    name: Build Universal PhotoBeam.apk
     runs-on: ubuntu-latest
 
     steps:
@@ -36,7 +36,7 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund --legacy-peer-deps
 
-      - name: Build web assets
+      - name: Build complete web bundle
         run: npm run build
 
       - name: Install Capacitor Android tooling
@@ -52,6 +52,9 @@ jobs:
               appId: "app.photobeam.p2p",
               appName: "PhotoBeam",
               webDir: "dist",
+              android: {
+                allowMixedContent: false,
+              },
             };
             const serverUrl = (process.env.APP_SERVER_URL || "").trim();
             if (serverUrl && /^https?:\/\//i.test(serverUrl)) {
@@ -63,20 +66,53 @@ jobs:
             fs.writeFileSync("capacitor.config.json", JSON.stringify(config, null, 2));
           '
 
-      - name: Add and sync Android platform
+      - name: Add and sync Android project with all bundled files
         run: |
           npx cap add android
           npx cap sync android
 
-      - name: Build debug APK
+      - name: Ensure single universal APK (no split APKs)
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/build.gradle";
+            let text = fs.readFileSync(p, "utf8");
+            if (!text.includes("splits {")) {
+              text = text.replace(
+                /android\s*\{/,
+                `android {\n    splits {\n        abi { enable false }\n        density { enable false }\n    }`
+              );
+              fs.writeFileSync(p, text);
+            }
+          '
+
+      - name: Build single universal APK
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - name: Upload Android APK artifact
+      - name: Copy single APK output
+        run: |
+          test -f android/app/build/outputs/apk/debug/app-debug.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk PhotoBeam.apk
+          ls -lh PhotoBeam.apk
+
+      - name: Publish direct single APK to GitHub Releases
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: PhotoBeam Latest APK
+          body: |
+            Single complete installable Android APK (`PhotoBeam.apk`).
+            Download directly on your Android phone and tap to install — no unzipping or separate files needed.
+          make_latest: "true"
+          files: PhotoBeam.apk
+
+      - name: Upload single APK backup artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PhotoBeam-Android-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: PhotoBeam-APK
+          path: PhotoBeam.apk
           retention-days: 30

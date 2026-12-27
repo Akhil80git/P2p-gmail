@@ -1,4 +1,4 @@
-name: Build & Typecheck
+name: Build & Verify
 
 on:
   push:
@@ -12,8 +12,8 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Verify & Build Web App
+  verify:
+    name: Typecheck & Build Check
     runs-on: ubuntu-latest
 
     steps:
@@ -31,12 +31,5 @@ jobs:
       - name: TypeScript check
         run: npm run lint
 
-      - name: Build production web bundle
+      - name: Verify production build
         run: npm run build
-
-      - name: Upload web build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: PhotoBeam-Web-Dist
-          path: dist/
-          retention-days: 30
