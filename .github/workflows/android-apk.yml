@@ -1,0 +1,82 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Assemble PhotoBeam APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund --legacy-peer-deps
+
+      - name: Build web assets
+        run: npm run build
+
+      - name: Install Capacitor Android tooling
+        run: npm install --no-save --no-audit --no-fund --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+
+      - name: Generate Capacitor config
+        env:
+          APP_SERVER_URL: ${{ vars.APP_SERVER_URL }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const config = {
+              appId: "app.photobeam.p2p",
+              appName: "PhotoBeam",
+              webDir: "dist",
+            };
+            const serverUrl = (process.env.APP_SERVER_URL || "").trim();
+            if (serverUrl && /^https?:\/\//i.test(serverUrl)) {
+              config.server = {
+                url: serverUrl,
+                cleartext: serverUrl.startsWith("http://"),
+              };
+            }
+            fs.writeFileSync("capacitor.config.json", JSON.stringify(config, null, 2));
+          '
+
+      - name: Add and sync Android platform
+        run: |
+          npx cap add android
+          npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoBeam-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
